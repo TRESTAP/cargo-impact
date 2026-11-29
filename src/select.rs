@@ -247,6 +247,19 @@ impl Selector<'_> {
                 }
             }
         }
+        if let Some(map) = self.inp.map {
+            self.unmapped(map, pkg, f);
+            // Doc tests are not in the map.
+            if narrowed && pkg.has_lib() && self.inp.cfg.run.doc_tests {
+                self.out
+                    .doc
+                    .entry(pkg.name.clone())
+                    .or_default()
+                    .insert(format!(
+                        "{f} changed (doc tests are not in the coverage map)"
+                    ));
+            }
+        }
         if !narrowed {
             let why = if self.inp.map.is_some() {
                 "no test in the coverage map runs it"
@@ -275,6 +288,23 @@ impl Selector<'_> {
                     self.test_file(dp, &d, &reason);
                 } else if (self.inp.has_tests)(&d) {
                     self.unit_tests(dp, &d, &reason);
+                }
+            }
+        }
+    }
+
+    /// The targets the map was not built from, in the package of changed
+    /// file `f` and in every package that depends on it: what they run is
+    /// unknown, so they run whole.
+    fn unmapped(&mut self, map: &Map, pkg: &Package, f: &str) {
+        let ws = self.inp.ws;
+        let mut users = ws.users_of(&pkg.name);
+        users.insert(pkg.name.clone());
+        for q in ws.packages.iter().filter(|q| users.contains(&q.name)) {
+            for t in &q.targets {
+                if !map.has_target(&q.name, t.kind, &t.name) {
+                    let reason = format!("not in the coverage map, and {f} changed");
+                    self.add_all(q, t.kind, &t.name, &reason);
                 }
             }
         }
@@ -413,6 +443,7 @@ mod tests {
     /// `cli` (lib, test `flow`), which depends on `api`.
     fn ws() -> Workspace {
         Workspace {
+            deps: [("cli".to_owned(), ["api".to_owned()].into())].into(),
             packages: vec![
                 Package {
                     name: "api".into(),
@@ -438,7 +469,9 @@ mod tests {
 
     fn map() -> Map {
         serde_json::from_str(
-            r#"{"version":1,"commit":"c","tests":[
+            r#"{"version":1,"commit":"c",
+              "targets":["api/lib/api","api/test/grants","api/test/it","api/test/keys","cli/bin/cli","cli/test/flow"],
+              "tests":[
                 "api/test/grants::grant_is_listed",
                 "api/lib/api::ops::tests::checks",
                 "cli/test/flow::flow_apply",
@@ -568,7 +601,7 @@ mod tests {
                 "cli/test/flow=flow_apply"
             ]
         );
-        assert!(s.doc.is_empty());
+        assert!(s.doc.contains_key("api"), "doc tests are not in the map");
         // ops.rs has tests of its own: those added since the map run too.
         let s = run(
             &["crates/api/src/ops.rs"],
@@ -589,6 +622,41 @@ mod tests {
             1,
             "the test of a target that is gone is reported: {:?}",
             s.notes
+        );
+    }
+
+    #[test]
+    fn targets_the_map_was_not_built_from_run_whole_in_the_package_and_its_users() {
+        let mut m = map();
+        m.targets = vec!["api/test/grants".into(), "cli/test/flow".into()];
+        let s = run(
+            &["crates/api/src/rest.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert_eq!(
+            keys(&s),
+            [
+                "api/lib/api=*",
+                "api/test/grants=grant_is_listed",
+                "api/test/it=*",
+                "api/test/keys=*",
+                "cli/bin/cli=*",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        // A change in cli does not reach api's unmapped targets.
+        let s = run(
+            &["crates/cli/src/plain.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert!(
+            keys(&s).iter().all(|k| k.starts_with("cli/")),
+            "{:?}",
+            keys(&s)
         );
     }
 
@@ -711,6 +779,7 @@ mod tests {
         let m = Map {
             version: 1,
             commit: "c".into(),
+            targets: map().targets,
             files: [(
                 "crates/api/src/rest.rs".to_owned(),
                 (0..tests.len() as u32).collect(),

@@ -58,6 +58,10 @@ pub struct Map {
     pub path: String,
     /// A map built more than this many commits before HEAD is not used.
     pub max_age_commits: u32,
+    /// Where `map build` keeps its instrumented build.
+    pub target_dir: String,
+    /// `map build` stops a test that runs longer than this.
+    pub test_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +117,8 @@ impl Default for Map {
         Map {
             path: ".impact/map.json".into(),
             max_age_commits: 200,
+            target_dir: ".impact/target".into(),
+            test_timeout_secs: 600,
         }
     }
 }

@@ -7,6 +7,8 @@ workspaces whose full test suite is too large to run on every change.
 cargo impact status   # the commits and files not tested yet
 cargo impact list     # the tests that would run, and the reason for each
 cargo impact run      # run them; when they pass, record HEAD as tested
+cargo impact map build [-p PACKAGE]... [--jobs N]   # build the coverage map
+cargo impact map stats                              # files most tests execute
 ```
 
 Install: `cargo install --path .` (or `--git <this repository>`). It needs
@@ -49,6 +51,21 @@ depend on, for example). When the answer is unknown the
 whole package runs: a missing graph, a missing or old map, or a missing
 `graphify` never makes the selection smaller.
 
+## Building the map
+
+`cargo impact map build`, on the base branch with a clean tree. It needs
+`rustup component add llvm-tools`. Every test runs once, alone, built with
+`-C instrument-coverage` in a target directory of its own
+(`.impact/target`), and `llvm-cov` reads which files it executed. That is a
+second full build of the workspace and one process per test: run it when
+the machine is free. A run that stops continues at the same commit from the
+last finished test target.
+
+With `-p`, the map covers only those packages. That is safe: a target the
+map was not built from runs whole whenever a file changes in its package or
+in a package it depends on. Doc tests are never in the map and run whenever
+their package's source changes.
+
 ## impact.toml
 
 At the repository root; every key is optional. Defaults are shown.
@@ -78,6 +95,8 @@ depth = 2
 [map]
 path = ".impact/map.json"
 max_age_commits = 200
+target_dir = ".impact/target"
+test_timeout_secs = 600
 
 [run]
 wrapper = []        # put in front of every `cargo test`

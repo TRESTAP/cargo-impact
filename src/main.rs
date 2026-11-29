@@ -6,6 +6,7 @@ mod git;
 mod glob;
 mod graph;
 mod map;
+mod mapbuild;
 mod run;
 mod select;
 mod workspace;
@@ -26,6 +27,11 @@ Commands:
   run      run them; when they pass, record HEAD as tested
   mark     record HEAD as tested without running anything
   graph    build or update the code graph
+  map build [-p PACKAGE]... [--jobs N]
+           build the coverage map at HEAD (every test once, instrumented;
+           with -p only those packages, the rest stays unknown)
+  map stats
+           the files that most tests execute
 
 Options:
   --base REF     the branch whose state counts as tested (default: `base` in
@@ -41,6 +47,10 @@ Options:
 #[derive(Debug, Default)]
 struct Opts {
     command: String,
+    /// The word after `map`.
+    sub: Option<String>,
+    packages: Vec<String>,
+    jobs: Option<usize>,
     base: Option<String>,
     since: Option<String>,
     no_graph: bool,
@@ -70,6 +80,16 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-mark" => o.no_mark = true,
             "--keep-going" => o.keep_going = true,
             "--json" => o.json = true,
+            "-p" | "--package" => o
+                .packages
+                .push(it.next().ok_or("-p needs a package")?.clone()),
+            "--jobs" => {
+                let n = it.next().ok_or("--jobs needs a number")?;
+                o.jobs = Some(n.parse().map_err(|_| format!("--jobs {n}: not a number"))?);
+            }
+            word if o.command == "map" && o.sub.is_none() && !word.starts_with('-') => {
+                o.sub = Some(word.to_owned())
+            }
             "--" => {
                 let rest: Vec<String> = it.cloned().collect();
                 let mut halves = rest.splitn(2, |x| x == "--");
@@ -371,6 +391,59 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        "map" => match opts.sub.as_deref() {
+            Some("build") => {
+                let ctx = Context::load(opts)?;
+                if ctx.dirty() {
+                    return Err(
+                        "the map is built for a commit: commit or stash the changes first".into(),
+                    );
+                }
+                let ws = workspace::Workspace::load(&ctx.repo.root)?;
+                let jobs = opts.jobs.unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map_or(2, |n| n.get() / 2)
+                        .max(1)
+                });
+                let map = mapbuild::build(
+                    &ctx.repo.root,
+                    &ws,
+                    &ctx.cfg,
+                    &ctx.untested.head,
+                    &mapbuild::Options {
+                        packages: opts.packages.clone(),
+                        jobs,
+                    },
+                )?;
+                println!(
+                    "{}: {} test(s) of {} target(s), {} file(s), at {}",
+                    ctx.cfg.map.path,
+                    map.tests.len(),
+                    map.targets.len(),
+                    map.files.len(),
+                    short(&map.commit)
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Some("stats") => {
+                let ctx = Context::load(opts)?;
+                let path = ctx.repo.root.join(&ctx.cfg.map.path);
+                let map = map::Map::load(&path)?
+                    .ok_or_else(|| format!("no map at {}", ctx.cfg.map.path))?;
+                println!(
+                    "built at {}: {} test(s) of {} target(s), {} file(s)",
+                    short(&map.commit),
+                    map.tests.len(),
+                    map.targets.len(),
+                    map.files.len()
+                );
+                for (file, n) in mapbuild::stats(&map).into_iter().take(40) {
+                    println!("{n:>7}  {file}");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            _ => Err(format!("map needs `build` or `stats`\n\n{USAGE}")),
+        },
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
 }
@@ -486,6 +559,14 @@ mod tests {
         assert_eq!(o.test_args, ["--nocapture"]);
         assert_eq!(parse(&args("list --json")).unwrap().command, "list");
         assert!(parse(&args("list --frob")).is_err());
+        let m = parse(&args("map build -p api --package cli --jobs 3")).unwrap();
+        assert_eq!(
+            (m.command.as_str(), m.sub.as_deref()),
+            ("map", Some("build"))
+        );
+        assert_eq!(m.packages, ["api", "cli"]);
+        assert_eq!(m.jobs, Some(3));
+        assert!(parse(&args("list build")).is_err());
         assert!(parse(&args("list --since")).is_err());
     }
 

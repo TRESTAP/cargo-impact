@@ -20,6 +20,10 @@ pub struct Map {
     pub version: u32,
     /// The commit the map was built at.
     pub commit: String,
+    /// The test targets the map was built from, as `PACKAGE/KIND/TARGET`.
+    /// What a target outside this list runs is unknown.
+    #[serde(default)]
+    pub targets: Vec<String>,
     pub tests: Vec<String>,
     /// File path to indexes into `tests`.
     pub files: BTreeMap<String, Vec<u32>>,
@@ -64,6 +68,15 @@ impl Map {
             ));
         }
         Ok(Some(map))
+    }
+
+    pub fn target_id(package: &str, kind: Kind, target: &str) -> String {
+        format!("{package}/{}/{target}", kind.as_str())
+    }
+
+    pub fn has_target(&self, package: &str, kind: Kind, target: &str) -> bool {
+        let id = Map::target_id(package, kind, target);
+        self.targets.contains(&id)
     }
 
     /// The tests that executed `file`; `None` when the map has no entry.

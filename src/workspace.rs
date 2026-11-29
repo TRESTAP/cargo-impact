@@ -1,6 +1,7 @@
 //! The packages and test-bearing targets of the Cargo workspace, with paths
 //! relative to the repository root.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -73,6 +74,9 @@ impl Package {
 #[derive(Debug, Clone, Default)]
 pub struct Workspace {
     pub packages: Vec<Package>,
+    /// Package to the workspace packages it depends on directly
+    /// (dev-dependencies and build-dependencies included).
+    pub deps: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Workspace {
@@ -86,6 +90,20 @@ impl Workspace {
 
     pub fn package(&self, name: &str) -> Option<&Package> {
         self.packages.iter().find(|p| p.name == name)
+    }
+
+    /// The packages that depend on `name`, directly or through others.
+    pub fn users_of(&self, name: &str) -> BTreeSet<String> {
+        let mut users: BTreeSet<String> = BTreeSet::new();
+        let mut frontier = vec![name.to_owned()];
+        while let Some(n) = frontier.pop() {
+            for (user, deps) in &self.deps {
+                if deps.contains(&n) && user != name && users.insert(user.clone()) {
+                    frontier.push(user.clone());
+                }
+            }
+        }
+        users
     }
 
     /// Reads the workspace with `cargo metadata`, run at `root`.
@@ -115,6 +133,7 @@ impl Workspace {
             Some(r.to_string_lossy().replace('\\', "/"))
         };
         let mut packages = Vec::new();
+        let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for p in meta["packages"].as_array().into_iter().flatten() {
             let (Some(name), Some(manifest)) = (p["name"].as_str(), p["manifest_path"].as_str())
             else {
@@ -125,6 +144,16 @@ impl Workspace {
             let Some(manifest) = rel(manifest) else {
                 continue;
             };
+            deps.insert(
+                name.to_owned(),
+                p["dependencies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["name"].as_str())
+                    .map(str::to_owned)
+                    .collect(),
+            );
             let mut targets = Vec::new();
             for t in p["targets"].as_array().into_iter().flatten() {
                 if t["test"].as_bool() == Some(false) {
@@ -168,7 +197,13 @@ impl Workspace {
             });
         }
         packages.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Workspace { packages })
+        // Only dependencies inside the workspace matter here.
+        let names: BTreeSet<&str> = packages.iter().map(|p: &Package| p.name.as_str()).collect();
+        deps.retain(|name, _| names.contains(name.as_str()));
+        for d in deps.values_mut() {
+            d.retain(|n| names.contains(n.as_str()));
+        }
+        Ok(Workspace { packages, deps })
     }
 }
 
@@ -239,6 +274,7 @@ mod tests {
     #[test]
     fn the_longest_package_directory_owns_a_file() {
         let ws = Workspace {
+            deps: BTreeMap::new(),
             packages: vec![
                 Package {
                     name: "root".into(),
@@ -275,5 +311,33 @@ mod tests {
         assert_eq!(p.targets.len(), 2);
         assert_eq!(p.targets[1].src, "crates/api/tests/grants.rs");
         assert_eq!(p.targets[1].dir(), "crates/api/tests");
+    }
+
+    #[test]
+    fn users_follow_workspace_dependencies_through_other_packages() {
+        let pkg = |name: &str, deps: &[&str]| {
+            let deps: Vec<String> = deps
+                .iter()
+                .map(|d| format!(r#"{{"name":"{d}"}}"#))
+                .collect();
+            format!(
+                r#"{{"name":"{name}","manifest_path":"/r/{name}/Cargo.toml","targets":[],"dependencies":[{}]}}"#,
+                deps.join(",")
+            )
+        };
+        let json = format!(
+            r#"{{"packages":[{},{},{},{}]}}"#,
+            pkg("core", &["serde"]),
+            pkg("store", &["core"]),
+            pkg("api", &["store", "serde"]),
+            pkg("other", &[])
+        );
+        let ws = Workspace::from_metadata(json.as_bytes(), Path::new("/r")).unwrap();
+        assert_eq!(
+            ws.users_of("core").into_iter().collect::<Vec<_>>(),
+            ["api", "store"]
+        );
+        assert!(ws.users_of("api").is_empty());
+        assert!(!ws.deps["core"].contains("serde"));
     }
 }
