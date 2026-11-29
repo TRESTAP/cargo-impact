@@ -1,0 +1,367 @@
+//! What has not been tested yet: the commits since the branch's last tested
+//! state, and the files they and the working tree changed.
+//!
+//! A passing run records HEAD in `refs/impact/tested/<branch>`. The next run
+//! starts from that marker, or from the merge base with the base branch
+//! (whose state counts as tested), whichever leaves fewer changed files.
+//! On the base branch itself only the marker counts.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct Repo {
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// The branch's marker of its last passing run.
+    Marker(String),
+    /// The merge base with the base branch.
+    Base(String),
+    /// Given with `--since`.
+    Given(String),
+}
+
+impl Start {
+    pub fn commit(&self) -> &str {
+        match self {
+            Start::Marker(c) | Start::Base(c) | Start::Given(c) => c,
+        }
+    }
+
+    pub fn describe(&self, base: &str) -> String {
+        match self {
+            Start::Marker(c) => format!("last tested commit {}", short(c)),
+            Start::Base(c) => format!("merge base with {base} {}", short(c)),
+            Start::Given(c) => format!("--since {}", short(c)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Untested {
+    pub head: String,
+    pub branch: Option<String>,
+    pub start: Start,
+    /// `<short hash> <subject>` of each commit after the start, newest first.
+    pub commits: Vec<String>,
+    /// Files changed since the start, committed or not, old and new names of
+    /// a rename both.
+    pub files: Vec<String>,
+    /// Files that differ from HEAD in the working tree, untracked ones
+    /// included.
+    pub uncommitted: Vec<String>,
+}
+
+pub fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(9)]
+}
+
+impl Repo {
+    /// The repository containing `dir`.
+    pub fn discover(dir: &Path) -> Result<Repo, String> {
+        let out = git_in(dir, &["rev-parse", "--show-toplevel"])?;
+        Ok(Repo {
+            root: PathBuf::from(out.trim()),
+        })
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String, String> {
+        git_in(&self.root, args)
+    }
+
+    fn rev(&self, name: &str) -> Option<String> {
+        let spec = format!("{name}^{{commit}}");
+        self.git(&["rev-parse", "--verify", "--quiet", &spec])
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn head(&self) -> Result<String, String> {
+        self.rev("HEAD")
+            .ok_or_else(|| "the repository has no commit yet".to_owned())
+    }
+
+    pub fn branch(&self) -> Option<String> {
+        self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn marker_ref(branch: &str) -> String {
+        format!("refs/impact/tested/{branch}")
+    }
+
+    fn is_ancestor(&self, ancestor: &str, of: &str) -> bool {
+        self.git(&["merge-base", "--is-ancestor", ancestor, of])
+            .is_ok()
+    }
+
+    fn zlist(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        Ok(self
+            .git(args)?
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn committed(&self, from: &str, head: &str) -> Result<Vec<String>, String> {
+        self.zlist(&["diff", "--name-only", "--no-renames", "-z", from, head])
+    }
+
+    /// The untested commits and files. `since` overrides the start.
+    pub fn untested(&self, base: &str, since: Option<&str>) -> Result<Untested, String> {
+        let head = self.head()?;
+        let branch = self.branch();
+        let mut candidates = Vec::new();
+        if let Some(since) = since {
+            let c = self
+                .rev(since)
+                .ok_or_else(|| format!("--since {since}: no such commit"))?;
+            candidates.push(Start::Given(c));
+        } else {
+            if let Some(b) = &branch
+                && let Some(m) = self.rev(&Repo::marker_ref(b))
+                && self.is_ancestor(&m, &head)
+            {
+                candidates.push(Start::Marker(m));
+            }
+            // On the base branch itself the merge base is HEAD and says
+            // nothing: there only the marker knows what was tested.
+            let on_base = branch.as_deref() == Some(base);
+            if !(on_base && !candidates.is_empty())
+                && self.rev(base).is_some()
+                && let Ok(mb) = self.git(&["merge-base", base, "HEAD"])
+            {
+                candidates.push(Start::Base(mb.trim().to_owned()));
+            }
+            if candidates.is_empty() {
+                return Err(format!(
+                    "nothing to compare with: no branch `{base}` and no tested marker; set `base` in impact.toml or pass --since"
+                ));
+            }
+        }
+        // Either start is a tested state; the nearer one leaves less to test.
+        let mut best: Option<(Start, Vec<String>)> = None;
+        for start in candidates {
+            let files = self.committed(start.commit(), &head)?;
+            if best.as_ref().is_none_or(|(_, f)| files.len() < f.len()) {
+                best = Some((start, files));
+            }
+        }
+        let (start, committed) = best.expect("at least one candidate");
+        let mut files: BTreeSet<String> = committed.into_iter().collect();
+        let uncommitted = self.zlist(&["diff", "--name-only", "--no-renames", "-z", "HEAD"])?;
+        let untracked = self.zlist(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        let mut uncommitted = uncommitted;
+        uncommitted.extend(untracked);
+        files.extend(uncommitted.iter().cloned());
+        let range = format!("{}..{head}", start.commit());
+        let commits = self
+            .git(&["log", "--format=%h %s", &range])?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok(Untested {
+            head,
+            branch,
+            start,
+            commits,
+            files: files.into_iter().collect(),
+            uncommitted,
+        })
+    }
+
+    /// Records `commit` as the branch's tested state.
+    pub fn mark(&self, branch: &str, commit: &str) -> Result<(), String> {
+        self.git(&["update-ref", &Repo::marker_ref(branch), commit])
+            .map(|_| ())
+    }
+
+    /// Commits between `from` and HEAD; `None` when `from` is unknown here
+    /// or not an ancestor of HEAD.
+    pub fn commits_since(&self, from: &str) -> Option<u32> {
+        let c = self.rev(from)?;
+        if !self.is_ancestor(&c, "HEAD") {
+            return None;
+        }
+        let range = format!("{c}..HEAD");
+        self.git(&["rev-list", "--count", &range])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("git {}: {e}", args.join(" ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A repository in a fresh temporary directory, removed on drop.
+    struct Fixture {
+        repo: Repo,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let dir =
+                std::env::temp_dir().join(format!("cargo-impact-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = Fixture {
+                repo: Repo { root: dir },
+            };
+            f.git(&["init", "--quiet", "--initial-branch", "main"]);
+            f.commit("a.rs", "first");
+            f
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let mut full = vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            full.extend(args);
+            git_in(&self.repo.root, &full).unwrap()
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            std::fs::write(self.repo.root.join(file), text).unwrap();
+        }
+
+        fn commit(&self, file: &str, text: &str) {
+            self.write(file, text);
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "--quiet", "-m", &format!("change {file}")]);
+        }
+
+        fn untested(&self) -> Untested {
+            self.repo.untested("main", None).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.repo.root);
+        }
+    }
+
+    #[test]
+    fn a_branch_is_untested_since_its_base_then_since_its_marker() {
+        let f = Fixture::new("marker");
+        f.git(&["checkout", "--quiet", "-b", "card"]);
+        let u = f.untested();
+        assert!(u.commits.is_empty() && u.files.is_empty());
+        f.commit("b.rs", "one");
+        f.commit("c.rs", "two");
+        let u = f.untested();
+        assert!(matches!(u.start, Start::Base(_)));
+        assert_eq!(u.files, ["b.rs", "c.rs"]);
+        assert_eq!(u.commits.len(), 2);
+        assert_eq!(u.branch.as_deref(), Some("card"));
+
+        f.repo.mark("card", &u.head).unwrap();
+        let u = f.untested();
+        assert!(matches!(u.start, Start::Marker(_)));
+        assert!(u.commits.is_empty() && u.files.is_empty());
+
+        f.commit("c.rs", "three");
+        let u = f.untested();
+        assert_eq!(u.files, ["c.rs"]);
+        assert_eq!(u.commits.len(), 1);
+        // --since overrides the marker.
+        let all = f.repo.untested("main", Some("main")).unwrap();
+        assert_eq!(all.files, ["b.rs", "c.rs"]);
+        assert!(f.repo.untested("main", Some("nope")).is_err());
+    }
+
+    #[test]
+    fn uncommitted_and_untracked_files_count_and_renames_name_both_paths() {
+        let f = Fixture::new("dirty");
+        f.git(&["checkout", "--quiet", "-b", "card"]);
+        f.write("a.rs", "edited");
+        f.write("new.rs", "x");
+        let u = f.untested();
+        assert_eq!(u.files, ["a.rs", "new.rs"]);
+        assert_eq!(u.uncommitted, ["a.rs", "new.rs"]);
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "--quiet", "-m", "x"]);
+        f.git(&["mv", "new.rs", "moved.rs"]);
+        f.git(&["commit", "--quiet", "-m", "move"]);
+        let u = f.untested();
+        assert_eq!(u.files, ["a.rs", "moved.rs"]);
+        assert!(u.uncommitted.is_empty());
+        f.repo.mark("card", &u.head).unwrap();
+        f.git(&["mv", "moved.rs", "again.rs"]);
+        f.git(&["commit", "--quiet", "-m", "move again"]);
+        assert_eq!(f.untested().files, ["again.rs", "moved.rs"]);
+    }
+
+    #[test]
+    fn a_marker_that_is_not_an_ancestor_is_not_used_and_the_nearer_start_wins() {
+        let f = Fixture::new("rewritten");
+        f.git(&["checkout", "--quiet", "-b", "card"]);
+        f.commit("b.rs", "one");
+        let old = f.untested().head;
+        f.repo.mark("card", &old).unwrap();
+        // The branch is rewritten: the marked commit is no longer in it.
+        f.git(&["commit", "--quiet", "--amend", "-m", "rewritten"]);
+        let u = f.untested();
+        assert!(matches!(u.start, Start::Base(_)));
+        assert_eq!(u.files, ["b.rs"]);
+
+        // main moves on and is merged in: its files were tested there, so
+        // the merge base (main's tip) is the nearer start, not the marker.
+        f.repo.mark("card", &u.head).unwrap();
+        f.git(&["checkout", "--quiet", "main"]);
+        f.commit("m1.rs", "x");
+        f.commit("m2.rs", "x");
+        f.git(&["checkout", "--quiet", "card"]);
+        f.git(&["merge", "--quiet", "--no-edit", "main"]);
+        let u = f.untested();
+        assert!(matches!(u.start, Start::Base(_)), "{:?}", u.start);
+        assert_eq!(u.files, ["b.rs"]);
+        assert_eq!(f.repo.commits_since(&old), None);
+        assert_eq!(f.repo.commits_since("main"), Some(2));
+    }
+
+    #[test]
+    fn on_the_base_branch_only_the_marker_gives_untested_commits() {
+        let f = Fixture::new("base");
+        assert!(f.untested().files.is_empty());
+        let first = f.untested().head;
+        f.repo.mark("main", &first).unwrap();
+        f.commit("b.rs", "one");
+        // The merge base with main is HEAD itself (no files); the marker
+        // is what knows b.rs was never tested. The start with fewer files
+        // must not hide it.
+        let u = f.untested();
+        assert_eq!(u.files, ["b.rs"], "{:?}", u.start);
+    }
+}

@@ -1,0 +1,729 @@
+//! From changed files to the tests to run.
+//!
+//! The rule throughout: a test is left out only for a measured reason (the
+//! coverage map says it never ran the changed file) or a structural one (the
+//! change is in another package, or in another test file). Whenever the
+//! answer is unknown the whole package runs. The code graph only adds tests.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::config::Config;
+use crate::glob;
+use crate::graph::Dependents;
+use crate::map::{Map, TestId};
+use crate::workspace::{Kind, Package, Workspace, module_path, under};
+
+/// Above this many name filters a target runs whole: the command line stays
+/// short and the saving is gone anyway.
+pub const MAX_FILTERS: usize = 150;
+
+/// Package, kind, target name.
+pub type Key = (String, Kind, String);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub all: bool,
+    /// Test-name filters (substring match, as `cargo test` does).
+    pub filters: BTreeSet<String>,
+    pub reasons: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Selection {
+    pub targets: BTreeMap<Key, Entry>,
+    /// Packages whose doc tests run.
+    pub doc: BTreeMap<String, BTreeSet<String>>,
+    /// Changed files that select nothing, with the reason.
+    pub skipped: Vec<(String, String)>,
+    pub notes: Vec<String>,
+    /// Mistakes in `impact.toml` that would silently drop a test.
+    pub errors: Vec<String>,
+}
+
+pub struct Inputs<'a> {
+    pub ws: &'a Workspace,
+    pub cfg: &'a Config,
+    pub changed: &'a [String],
+    pub graph: Option<&'a dyn Dependents>,
+    pub map: Option<&'a Map>,
+    /// Whether the file at this path has tests in it.
+    pub has_tests: &'a dyn Fn(&str) -> bool,
+}
+
+pub fn select(inp: &Inputs<'_>) -> Selection {
+    let mut s = Selector {
+        inp,
+        out: Selection::default(),
+        unknown_map_tests: 0,
+    };
+    for f in inp.changed {
+        s.file(f);
+    }
+    for spec in &inp.cfg.always {
+        s.spec(spec, "always (impact.toml)", "always");
+    }
+    if s.unknown_map_tests > 0 {
+        s.out.notes.push(format!(
+            "{} test(s) of the coverage map are in targets that no longer exist; rebuild the map",
+            s.unknown_map_tests
+        ));
+    }
+    for (key, e) in &mut s.out.targets {
+        if !e.all && e.filters.len() > MAX_FILTERS {
+            e.all = true;
+            e.reasons.insert(format!(
+                "more than {MAX_FILTERS} tests of {} selected: running it whole",
+                key.2
+            ));
+        }
+        if e.all {
+            e.filters.clear();
+        }
+    }
+    s.out
+}
+
+struct Selector<'a> {
+    inp: &'a Inputs<'a>,
+    out: Selection,
+    unknown_map_tests: usize,
+}
+
+impl Selector<'_> {
+    fn add_all(&mut self, pkg: &Package, kind: Kind, name: &str, reason: &str) {
+        let e = self
+            .out
+            .targets
+            .entry((pkg.name.clone(), kind, name.to_owned()))
+            .or_default();
+        e.all = true;
+        e.reasons.insert(reason.to_owned());
+    }
+
+    fn add_filter(&mut self, pkg: &str, kind: Kind, name: &str, filter: &str, reason: &str) {
+        let e = self
+            .out
+            .targets
+            .entry((pkg.to_owned(), kind, name.to_owned()))
+            .or_default();
+        e.filters.insert(filter.to_owned());
+        e.reasons.insert(reason.to_owned());
+    }
+
+    fn add_package(&mut self, pkg: &Package, reason: &str) {
+        for t in &pkg.targets {
+            self.add_all(pkg, t.kind, &t.name, reason);
+        }
+        if pkg.has_lib() && self.inp.cfg.run.doc_tests {
+            self.out
+                .doc
+                .entry(pkg.name.clone())
+                .or_default()
+                .insert(reason.to_owned());
+        }
+    }
+
+    fn add_package_tests(&mut self, pkg: &Package, reason: &str) {
+        for t in pkg.targets.iter().filter(|t| t.kind == Kind::Test) {
+            self.add_all(pkg, t.kind, &t.name, reason);
+        }
+    }
+
+    fn file(&mut self, f: &str) {
+        let cfg = self.inp.cfg;
+        let ws = self.inp.ws;
+        if glob::any(&cfg.ignore, f) {
+            self.out
+                .skipped
+                .push((f.to_owned(), "ignored by impact.toml".into()));
+            return;
+        }
+        let mut by_rule = false;
+        for rule in cfg.also.iter().filter(|r| glob::any(&r.paths, f)) {
+            by_rule = true;
+            for t in &rule.tests {
+                self.spec(t, &format!("{f} changed (rule in impact.toml)"), "also");
+            }
+        }
+        if glob::any(&cfg.widen.workspace, f) {
+            let reason = format!("{f} changed (every package)");
+            for p in &ws.packages {
+                self.add_package(p, &reason);
+            }
+            return;
+        }
+        let Some(pkg) = ws.owner(f) else {
+            if !by_rule {
+                self.out
+                    .skipped
+                    .push((f.to_owned(), "outside every Cargo package".into()));
+            }
+            return;
+        };
+        if glob::any(&cfg.widen.package, f) {
+            self.add_package(pkg, &format!("{f} changed (its whole package)"));
+            return;
+        }
+        let in_tests = is_test_file(pkg, f);
+        if !f.ends_with(".rs") {
+            if in_tests {
+                self.add_package_tests(pkg, &format!("{f} changed (test data)"));
+            } else {
+                self.add_package(
+                    pkg,
+                    &format!("{f} changed (not Rust source: its whole package)"),
+                );
+            }
+        } else if in_tests {
+            self.test_file(pkg, f, &format!("{f} changed"));
+        } else {
+            self.source_file(pkg, f);
+        }
+    }
+
+    /// A Rust file that belongs to the package's integration tests.
+    fn test_file(&mut self, pkg: &Package, f: &str, reason: &str) {
+        if let Some(t) = pkg
+            .targets
+            .iter()
+            .find(|t| t.kind == Kind::Test && t.src == f)
+        {
+            self.add_all(pkg, Kind::Test, &t.name, reason);
+            return;
+        }
+        // A target with a directory of its own (tests/it/main.rs) owns the
+        // files below it; anything else under tests/ is shared by them all.
+        let tests_dir = pkg.tests_dir();
+        let owners: Vec<_> = pkg
+            .targets
+            .iter()
+            .filter(|t| t.kind == Kind::Test && t.dir() != tests_dir && under(f, t.dir()))
+            .collect();
+        if owners.is_empty() {
+            self.add_package_tests(pkg, &format!("{reason} (shared by the package's tests)"));
+            return;
+        }
+        for t in owners {
+            let module = module_path(t.dir(), f).filter(|_| (self.inp.has_tests)(f));
+            match module {
+                Some(m) if self.used_only_by(f, &t.src) => {
+                    self.add_filter(&pkg.name, Kind::Test, &t.name, &format!("{m}::"), reason);
+                }
+                _ => self.add_all(
+                    pkg,
+                    Kind::Test,
+                    &t.name,
+                    &format!("{reason} (other test modules may use it)"),
+                ),
+            }
+        }
+    }
+
+    /// Whether the graph shows no file but `root` depending on `f`. Without
+    /// a graph nothing is known, so the answer is no.
+    fn used_only_by(&self, f: &str, root: &str) -> bool {
+        match self.inp.graph {
+            Some(g) => g.dependents(f, 1).iter().all(|(d, _)| d == root || d == f),
+            None => false,
+        }
+    }
+
+    /// A Rust file of the package's own code.
+    fn source_file(&mut self, pkg: &Package, f: &str) {
+        let depth = self.inp.cfg.graph.depth;
+        let mut narrowed = false;
+        if let Some(map) = self.inp.map {
+            if let Some(tests) = map.tests_for(f) {
+                self.add_tests(&tests, &format!("ran {f} when the coverage map was built"));
+                narrowed = true;
+            } else if let Some(g) = self.inp.graph {
+                // No test ran the file itself (types only, or new): the
+                // tests of what depends on it stand in.
+                for (d, _) in g.dependents(f, depth) {
+                    if let Some(tests) = map.tests_for(&d) {
+                        self.add_tests(&tests, &format!("ran {d}, which depends on {f}"));
+                        narrowed = true;
+                    }
+                }
+            }
+        }
+        if !narrowed {
+            let why = if self.inp.map.is_some() {
+                "no test in the coverage map runs it"
+            } else {
+                "no coverage map"
+            };
+            self.add_package(pkg, &format!("{f} changed ({why}: its whole package)"));
+        } else if (self.inp.has_tests)(f) {
+            // Tests added to the file since the map was built.
+            self.unit_tests(pkg, f, &format!("tests in {f}, which changed"));
+        }
+        if self.inp.map.is_none()
+            && let Some(g) = self.inp.graph
+        {
+            // Without a map the package of the change runs whole; the graph
+            // adds the tests of other packages that reach the file.
+            for (d, _) in g.dependents(f, depth) {
+                let Some(dp) = self.inp.ws.owner(&d) else {
+                    continue;
+                };
+                if dp.name == pkg.name || !d.ends_with(".rs") {
+                    continue;
+                }
+                let reason = format!("{d} depends on {f}, which changed");
+                if is_test_file(dp, &d) {
+                    self.test_file(dp, &d, &reason);
+                } else if (self.inp.has_tests)(&d) {
+                    self.unit_tests(dp, &d, &reason);
+                }
+            }
+        }
+    }
+
+    /// The unit tests inside source file `f`.
+    fn unit_tests(&mut self, pkg: &Package, f: &str, reason: &str) {
+        let holds = |kind: Kind| {
+            pkg.targets
+                .iter()
+                .filter(move |t| t.kind == kind && (t.src == f || under(f, t.dir())))
+        };
+        // A module under src/ belongs to the library when there is one.
+        let targets: Vec<_> = if holds(Kind::Lib).next().is_some() {
+            holds(Kind::Lib).collect()
+        } else {
+            holds(Kind::Bin).collect()
+        };
+        for t in targets {
+            match module_path(t.dir(), f) {
+                Some(m) => self.add_filter(&pkg.name, t.kind, &t.name, &format!("{m}::"), reason),
+                None => self.add_all(pkg, t.kind, &t.name, reason),
+            }
+        }
+    }
+
+    fn add_tests(&mut self, tests: &[TestId<'_>], reason: &str) {
+        for t in tests {
+            let known = self.inp.ws.package(t.package).is_some_and(|p| {
+                p.targets
+                    .iter()
+                    .any(|x| x.kind == t.kind && x.name == t.target)
+            });
+            if known {
+                self.add_filter(t.package, t.kind, t.target, t.test, reason);
+            } else {
+                self.unknown_map_tests += 1;
+            }
+        }
+    }
+
+    /// `package`, `package/lib`, `package/test/NAME` or `package/bin/NAME`,
+    /// a target optionally followed by `::FILTER`.
+    fn spec(&mut self, spec: &str, reason: &str, key: &str) {
+        let (target, filter) = match spec.split_once("::") {
+            Some((t, f)) => (t, Some(f)),
+            None => (spec, None),
+        };
+        let mut parts = target.split('/');
+        let pkg_name = parts.next().unwrap_or("");
+        let kind = parts.next();
+        let name = parts.next();
+        let Some(pkg) = self.inp.ws.package(pkg_name) else {
+            self.out
+                .errors
+                .push(format!("{key}: \"{spec}\": no package `{pkg_name}`"));
+            return;
+        };
+        let Some(kind) = kind else {
+            if filter.is_some() {
+                self.out
+                    .errors
+                    .push(format!("{key}: \"{spec}\": a filter needs a target"));
+            } else {
+                self.add_package(pkg, reason);
+            }
+            return;
+        };
+        let found = Kind::parse(kind).and_then(|k| {
+            pkg.targets.iter().find(|t| {
+                t.kind == k
+                    && (name.is_none_or(|n| n == t.name))
+                    && (name.is_some() || k == Kind::Lib)
+            })
+        });
+        let Some(t) = found.filter(|_| parts.next().is_none()) else {
+            self.out
+                .errors
+                .push(format!("{key}: \"{spec}\": no such target in `{pkg_name}`"));
+            return;
+        };
+        match filter {
+            Some(f) => self.add_filter(&pkg.name, t.kind, &t.name, f, reason),
+            None => self.add_all(pkg, t.kind, &t.name, reason),
+        }
+    }
+}
+
+/// Whether `f` belongs to the package's integration tests: under `tests/`,
+/// or the root of a test target kept elsewhere.
+fn is_test_file(pkg: &Package, f: &str) -> bool {
+    under(f, &pkg.tests_dir())
+        || pkg
+            .targets
+            .iter()
+            .any(|t| t.kind == Kind::Test && t.src == f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Target;
+
+    struct Deps(Vec<(&'static str, &'static str)>);
+
+    impl Dependents for Deps {
+        fn dependents(&self, file: &str, depth: usize) -> Vec<(String, String)> {
+            let mut out: Vec<(String, String)> = Vec::new();
+            let mut frontier = vec![file.to_owned()];
+            for _ in 0..depth {
+                let mut next = Vec::new();
+                for f in &frontier {
+                    for (dependent, on) in &self.0 {
+                        if on == f && *dependent != file && !out.iter().any(|(d, _)| d == dependent)
+                        {
+                            out.push(((*dependent).to_owned(), f.clone()));
+                            next.push((*dependent).to_owned());
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            out
+        }
+    }
+
+    fn target(kind: Kind, name: &str, src: &str) -> Target {
+        Target {
+            kind,
+            name: name.into(),
+            src: src.into(),
+        }
+    }
+
+    /// `api` (lib, tests `grants` and `keys`, a directory target `it`) and
+    /// `cli` (lib, test `flow`), which depends on `api`.
+    fn ws() -> Workspace {
+        Workspace {
+            packages: vec![
+                Package {
+                    name: "api".into(),
+                    dir: "crates/api".into(),
+                    targets: vec![
+                        target(Kind::Lib, "api", "crates/api/src/lib.rs"),
+                        target(Kind::Test, "grants", "crates/api/tests/grants.rs"),
+                        target(Kind::Test, "it", "crates/api/tests/it/main.rs"),
+                        target(Kind::Test, "keys", "crates/api/tests/keys.rs"),
+                    ],
+                },
+                Package {
+                    name: "cli".into(),
+                    dir: "crates/cli".into(),
+                    targets: vec![
+                        target(Kind::Bin, "cli", "crates/cli/src/main.rs"),
+                        target(Kind::Test, "flow", "crates/cli/tests/flow.rs"),
+                    ],
+                },
+            ],
+        }
+    }
+
+    fn map() -> Map {
+        serde_json::from_str(
+            r#"{"version":1,"commit":"c","tests":[
+                "api/test/grants::grant_is_listed",
+                "api/lib/api::ops::tests::checks",
+                "cli/test/flow::flow_apply",
+                "gone/test/old::x"],
+              "files":{
+                "crates/api/src/ops.rs":[0,1,2,3],
+                "crates/api/src/rest.rs":[0,2]}}"#,
+        )
+        .unwrap()
+    }
+
+    fn run(
+        changed: &[&str],
+        graph: Option<&dyn Dependents>,
+        map: Option<&Map>,
+        cfg: &Config,
+    ) -> Selection {
+        let ws = ws();
+        let changed: Vec<String> = changed.iter().map(|s| (*s).to_owned()).collect();
+        let has_tests =
+            |f: &str| f.contains("/tests/") || f.ends_with("ops.rs") || f.ends_with("cmd.rs");
+        select(&Inputs {
+            ws: &ws,
+            cfg,
+            changed: &changed,
+            graph,
+            map,
+            has_tests: &has_tests,
+        })
+    }
+
+    fn keys(s: &Selection) -> Vec<String> {
+        s.targets
+            .iter()
+            .map(|((p, k, n), e)| {
+                let scope = if e.all {
+                    "*".to_owned()
+                } else {
+                    e.filters.iter().cloned().collect::<Vec<_>>().join(",")
+                };
+                format!("{p}/{}/{n}={scope}", k.as_str())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_a_map_a_source_change_runs_its_package_only() {
+        let s = run(&["crates/api/src/ops.rs"], None, None, &Config::default());
+        assert_eq!(
+            keys(&s),
+            [
+                "api/lib/api=*",
+                "api/test/grants=*",
+                "api/test/it=*",
+                "api/test/keys=*"
+            ]
+        );
+        assert!(s.doc.contains_key("api"));
+    }
+
+    #[test]
+    fn a_changed_test_file_runs_that_target_only() {
+        let s = run(
+            &["crates/api/tests/keys.rs"],
+            None,
+            None,
+            &Config::default(),
+        );
+        assert_eq!(keys(&s), ["api/test/keys=*"]);
+        assert!(s.doc.is_empty());
+    }
+
+    #[test]
+    fn a_shared_test_helper_or_test_data_runs_every_test_target_of_the_package() {
+        for f in [
+            "crates/api/tests/support/mod.rs",
+            "crates/api/tests/snapshots/a.snap",
+        ] {
+            let s = run(&[f], None, None, &Config::default());
+            assert_eq!(
+                keys(&s),
+                ["api/test/grants=*", "api/test/it=*", "api/test/keys=*"],
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_module_of_a_directory_target_runs_alone_only_when_the_graph_shows_no_other_user() {
+        let f = "crates/api/tests/it/invitations.rs";
+        // No graph: unknown, so the whole target.
+        assert_eq!(
+            keys(&run(&[f], None, None, &Config::default())),
+            ["api/test/it=*"]
+        );
+        let alone = Deps(vec![(
+            "crates/api/tests/it/main.rs",
+            "crates/api/tests/it/invitations.rs",
+        )]);
+        assert_eq!(
+            keys(&run(&[f], Some(&alone), None, &Config::default())),
+            ["api/test/it=invitations::"]
+        );
+        let shared = Deps(vec![(
+            "crates/api/tests/it/sessions.rs",
+            "crates/api/tests/it/invitations.rs",
+        )]);
+        assert_eq!(
+            keys(&run(&[f], Some(&shared), None, &Config::default())),
+            ["api/test/it=*"]
+        );
+    }
+
+    #[test]
+    fn the_map_narrows_a_source_change_to_the_tests_that_ran_the_file() {
+        let m = map();
+        let s = run(
+            &["crates/api/src/rest.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert_eq!(
+            keys(&s),
+            [
+                "api/test/grants=grant_is_listed",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        assert!(s.doc.is_empty());
+        // ops.rs has tests of its own: those added since the map run too.
+        let s = run(
+            &["crates/api/src/ops.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert_eq!(
+            keys(&s),
+            [
+                "api/lib/api=ops::,ops::tests::checks",
+                "api/test/grants=grant_is_listed",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        assert_eq!(
+            s.notes.len(),
+            1,
+            "the test of a target that is gone is reported: {:?}",
+            s.notes
+        );
+    }
+
+    #[test]
+    fn a_file_the_map_does_not_know_uses_its_dependents_tests_or_its_package() {
+        let m = map();
+        let f = "crates/api/src/model.rs";
+        let s = run(&[f], None, Some(&m), &Config::default());
+        assert_eq!(keys(&s).len(), 4, "whole package: {:?}", keys(&s));
+        let g = Deps(vec![("crates/api/src/rest.rs", "crates/api/src/model.rs")]);
+        let s = run(&[f], Some(&g), Some(&m), &Config::default());
+        assert_eq!(
+            keys(&s),
+            [
+                "api/test/grants=grant_is_listed",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        // Dependents the map does not know either: the package again.
+        let g = Deps(vec![("crates/api/src/other.rs", "crates/api/src/model.rs")]);
+        assert_eq!(
+            keys(&run(&[f], Some(&g), Some(&m), &Config::default())).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn without_a_map_the_graph_adds_tests_of_other_packages() {
+        let g = Deps(vec![
+            ("crates/cli/tests/flow.rs", "crates/api/src/ops.rs"),
+            ("crates/cli/src/cmd.rs", "crates/api/src/ops.rs"),
+            ("crates/cli/src/plain.rs", "crates/api/src/ops.rs"),
+        ]);
+        let s = run(
+            &["crates/api/src/ops.rs"],
+            Some(&g),
+            None,
+            &Config::default(),
+        );
+        assert_eq!(
+            keys(&s),
+            [
+                "api/lib/api=*",
+                "api/test/grants=*",
+                "api/test/it=*",
+                "api/test/keys=*",
+                "cli/bin/cli=cmd::",
+                "cli/test/flow=*"
+            ]
+        );
+    }
+
+    #[test]
+    fn widening_and_ignoring_follow_the_configuration() {
+        let mut cfg = Config::default();
+        cfg.ignore.push("docs/**".into());
+        cfg.widen.package.push("**/migrations/**".into());
+        let m = map();
+        let s = run(
+            &["docs/DEV.md", "scripts/x.sh", "crates/api/migrations/1.sql"],
+            None,
+            Some(&m),
+            &cfg,
+        );
+        assert_eq!(keys(&s).len(), 4);
+        assert!(keys(&s).iter().all(|k| k.starts_with("api/")));
+        assert_eq!(s.skipped.len(), 2);
+        let s = run(&["Cargo.lock"], None, Some(&m), &cfg);
+        assert_eq!(keys(&s).len(), 6, "every target of every package");
+    }
+
+    #[test]
+    fn a_rule_adds_tests_for_paths_of_another_package_or_of_none() {
+        let cfg = Config {
+            also: vec![crate::config::Also {
+                paths: vec![
+                    "docs/openapi.json".into(),
+                    "crates/cli/migrations/**".into(),
+                ],
+                tests: vec!["api/test/keys".into()],
+            }],
+            ..Config::default()
+        };
+        let s = run(&["docs/openapi.json"], None, None, &cfg);
+        assert_eq!(keys(&s), ["api/test/keys=*"]);
+        assert!(s.skipped.is_empty());
+        let s = run(&["crates/cli/migrations/1.sql"], None, None, &cfg);
+        assert_eq!(
+            keys(&s),
+            ["api/test/keys=*", "cli/bin/cli=*", "cli/test/flow=*"]
+        );
+    }
+
+    #[test]
+    fn always_adds_targets_and_reports_what_it_cannot_find() {
+        let cfg = Config {
+            always: [
+                "api/test/keys",
+                "api/lib::ops::",
+                "api/test/missing",
+                "nope",
+            ]
+            .map(String::from)
+            .into(),
+            ..Config::default()
+        };
+        let s = run(&["crates/cli/tests/flow.rs"], None, None, &cfg);
+        assert_eq!(
+            keys(&s),
+            ["api/lib/api=ops::", "api/test/keys=*", "cli/test/flow=*"]
+        );
+        assert_eq!(s.errors.len(), 2);
+    }
+
+    #[test]
+    fn many_filters_become_the_whole_target() {
+        let tests: Vec<String> = (0..=MAX_FILTERS)
+            .map(|i| format!("api/test/grants::t{i}"))
+            .collect();
+        let m = Map {
+            version: 1,
+            commit: "c".into(),
+            files: [(
+                "crates/api/src/rest.rs".to_owned(),
+                (0..tests.len() as u32).collect(),
+            )]
+            .into(),
+            tests,
+        };
+        let s = run(
+            &["crates/api/src/rest.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert_eq!(keys(&s), ["api/test/grants=*"]);
+    }
+}
