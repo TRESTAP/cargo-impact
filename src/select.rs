@@ -13,10 +13,6 @@ use crate::graph::Dependents;
 use crate::map::{Change, Map, TestId};
 use crate::workspace::{Kind, Package, Workspace, module_path, under};
 
-/// Above this many name filters a target runs whole: the command line stays
-/// short and the saving is gone anyway.
-pub const MAX_FILTERS: usize = 150;
-
 /// Package, kind, target name.
 pub type Key = (String, Kind, String);
 
@@ -74,14 +70,9 @@ pub fn select(inp: &Inputs<'_>) -> Selection {
             s.unknown_map_tests
         ));
     }
-    for (key, e) in &mut s.out.targets {
-        if !e.all && e.filters.len() > MAX_FILTERS {
-            e.all = true;
-            e.reasons.insert(format!(
-                "more than {MAX_FILTERS} tests of {} selected: running it whole",
-                key.2
-            ));
-        }
+    // However many tests are selected, a target never runs whole for that:
+    // only the selected tests run (owner rule, 2026-11-30).
+    for e in s.out.targets.values_mut() {
         if e.all {
             e.filters.clear();
         }
@@ -1207,8 +1198,8 @@ mod tests {
     }
 
     #[test]
-    fn many_filters_become_the_whole_target() {
-        let tests: Vec<String> = (0..=MAX_FILTERS)
+    fn many_selected_tests_never_become_the_whole_target() {
+        let tests: Vec<String> = (0..=400)
             .map(|i| format!("api/test/grants::t{i}"))
             .collect();
         let m = Map {
@@ -1232,6 +1223,10 @@ mod tests {
             Some(&m),
             &Config::default(),
         );
-        assert_eq!(keys(&s), ["api/test/grants=*"]);
+        let k = keys(&s);
+        assert!(k.iter().all(|k| !k.ends_with("=*")), "{k:?}");
+        let e = s.targets.values().next().unwrap();
+        assert!(!e.all);
+        assert_eq!(e.filters.len(), 401);
     }
 }
