@@ -7,6 +7,8 @@
 //! On the base branch itself only the marker counts.
 
 use std::collections::BTreeSet;
+
+use crate::map::Change;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -183,6 +185,25 @@ impl Repo {
             .map(|_| ())
     }
 
+    /// The changed places of `file` between `commit` and the working tree,
+    /// in the line numbers `file` has at `commit`. `None` when git cannot
+    /// say.
+    pub fn changes_since(&self, commit: &str, file: &str) -> Option<Vec<Change>> {
+        let diff = self
+            .git(&[
+                "diff",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                commit,
+                "--",
+                file,
+            ])
+            .ok()?;
+        Some(parse_hunks(&diff))
+    }
+
     /// Commits between `from` and HEAD; `None` when `from` is unknown here
     /// or not an ancestor of HEAD.
     pub fn commits_since(&self, from: &str) -> Option<u32> {
@@ -197,6 +218,101 @@ impl Repo {
             .parse()
             .ok()
     }
+}
+
+/// The hunks of a `git diff -U0` of one file.
+pub fn parse_hunks(diff: &str) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    // Whether a changed line with code has been seen in the current hunk,
+    // and whether the first added one begins a function.
+    let mut first_added = true;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("@@ -") {
+            let old = rest.split(' ').next().unwrap_or("");
+            let (start, count) = match old.split_once(',') {
+                Some((a, b)) => (a.parse().unwrap_or(0), b.parse().unwrap_or(1)),
+                None => (old.parse().unwrap_or(0), 1),
+            };
+            out.push(Change {
+                start,
+                count,
+                trivial: true,
+                declares: false,
+                new_fn: false,
+            });
+            first_added = true;
+            continue;
+        }
+        let Some(hunk) = out.last_mut() else {
+            continue; // the file header, before the first hunk
+        };
+        let (added, text) = match line.as_bytes().first() {
+            Some(b'+') => (true, &line[1..]),
+            Some(b'-') => (false, &line[1..]),
+            _ => continue,
+        };
+        let text = text.trim();
+        if text.is_empty() || text.starts_with("//") {
+            continue;
+        }
+        hunk.trivial = false;
+        if declares(text) {
+            hunk.declares = true;
+        }
+        if added && first_added {
+            first_added = false;
+            hunk.new_fn = begins_fn(text);
+        }
+    }
+    out
+}
+
+/// The line without a leading visibility.
+fn item(text: &str) -> &str {
+    let t = text.trim_start();
+    match t.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => {
+            rest.split_once(')').map_or(rest, |(_, r)| r).trim_start()
+        }
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => t,
+    }
+}
+
+/// Whether a line of Rust declares something other than a function: its
+/// effect is decided at compile time, not by the lines a test executes.
+fn declares(text: &str) -> bool {
+    let t = item(text);
+    [
+        "struct ",
+        "enum ",
+        "union ",
+        "trait ",
+        "impl ",
+        "impl<",
+        "type ",
+        "const ",
+        "static ",
+        "use ",
+        "mod ",
+        "extern ",
+        "macro_rules!",
+        "#[",
+        "#![",
+        "unsafe impl",
+        "unsafe trait",
+    ]
+    .iter()
+    .any(|k| t.starts_with(k))
+        && !t.starts_with("const fn ")
+}
+
+fn begins_fn(text: &str) -> bool {
+    let mut t = item(text);
+    for word in ["const ", "async ", "unsafe "] {
+        t = t.strip_prefix(word).unwrap_or(t).trim_start();
+    }
+    t.starts_with("fn ")
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -349,6 +465,80 @@ mod tests {
         assert_eq!(u.files, ["b.rs"]);
         assert_eq!(f.repo.commits_since(&old), None);
         assert_eq!(f.repo.commits_since("main"), Some(2));
+    }
+
+    #[test]
+    fn hunks_give_old_lines_and_what_kind_of_change_it_is() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+@@ -12,2 +12,3 @@ fn handler() {\n-    let a = 1;\n-    old();\n+    let a = 2;\n+    new();\n+    more();\n\
+@@ -30 +31 @@\n-    // a comment\n+    // another comment\n\
+@@ -40,0 +42,4 @@\n+\n+pub(crate) async fn added() {\n+    body();\n+}\n\
+@@ -50 +55 @@\n-    pub name: String,\n+    pub name: Option<String>,\n\
+@@ -60,0 +66 @@\n+#[derive(Debug)]\n\
+@@ -70,3 +76,0 @@\n-    gone();\n-\n-    // with a comment\n";
+        let h = parse_hunks(diff);
+        let brief: Vec<(u32, u32, bool, bool, bool)> = h
+            .iter()
+            .map(|c| (c.start, c.count, c.trivial, c.declares, c.new_fn))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                (12, 2, false, false, false),
+                (30, 1, true, false, false),
+                (40, 0, false, false, true),
+                (50, 1, false, false, false),
+                (60, 0, false, true, false),
+                (70, 3, false, false, false),
+            ]
+        );
+        assert!(parse_hunks("").is_empty());
+    }
+
+    #[test]
+    fn declarations_and_functions_are_recognised_by_their_first_words() {
+        for d in [
+            "pub struct A {",
+            "impl<T> A<T> {",
+            "use std::fmt;",
+            "#[serde(default)]",
+            "pub(crate) const N: u32 = 3;",
+            "type X = Y;",
+        ] {
+            assert!(declares(d), "{d}");
+        }
+        for n in [
+            "let x = 1;",
+            "pub fn a() {",
+            "const fn a() {}",
+            "construct(a);",
+            "implement();",
+            "used = true;",
+        ] {
+            assert!(!declares(n), "{n}");
+        }
+        for f in [
+            "fn a() {",
+            "pub async fn a() {",
+            "pub(in crate::x) const unsafe fn a() {",
+        ] {
+            assert!(begins_fn(f), "{f}");
+        }
+        assert!(!begins_fn("fnord();") && !begins_fn("let f = fn_ptr;"));
+    }
+
+    #[test]
+    fn changes_since_a_commit_include_the_working_tree() {
+        let f = Fixture::new("hunks");
+        f.commit("a.rs", "fn a() {\n    one();\n    two();\n}\n");
+        let at = f.untested().head;
+        f.commit("a.rs", "fn a() {\n    one();\n    2;\n}\n");
+        f.write("a.rs", "fn a() {\n    1;\n    2;\n}\n");
+        let c = f.repo.changes_since(&at, "a.rs").unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].start, c[0].count), (2, 2));
+        assert!(f.repo.changes_since(&at, "none.rs").unwrap().is_empty());
+        assert!(f.repo.changes_since("nope", "a.rs").is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Builds the coverage map: every test of the chosen packages runs once, in
-//! a process of its own, built with `-C instrument-coverage`; the files each
+//! a process of its own, built with `-C instrument-coverage`; the lines each
 //! one executed are read from its profile with `llvm-cov`.
 //!
 //! The instrumented build has its own target directory (`[map] target_dir`),
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::map::{Map, VERSION};
+use crate::map::{self, FileCov, Map, VERSION};
 use crate::workspace::{Kind, Package, Target, Workspace};
 
 pub struct Options {
@@ -26,8 +26,36 @@ pub struct Options {
     pub jobs: usize,
 }
 
-/// Whether a test passed and the files it executed.
-type Ran = Result<(bool, Vec<String>), String>;
+/// A source file as one test saw it: the lines that hold code and the lines
+/// the test executed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLines {
+    pub file: String,
+    pub exec: BTreeSet<u32>,
+    pub hit: BTreeSet<u32>,
+}
+
+/// Whether a test passed, and the files it executed.
+type Ran = Result<(bool, Vec<FileLines>), String>;
+
+/// One mapped test, as kept in the progress file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TestRun {
+    name: String,
+    passed: bool,
+    /// File and the lines executed, as flat ranges.
+    files: Vec<(String, Vec<u32>)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Partial {
+    version: u32,
+    commit: String,
+    /// Targets finished, with their tests.
+    done: BTreeMap<String, Vec<TestRun>>,
+    /// File to its executable lines, as flat ranges.
+    exec: BTreeMap<String, Vec<u32>>,
+}
 
 struct Tools {
     profdata: PathBuf,
@@ -148,43 +176,39 @@ pub fn parse_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The files with executed code, from `llvm-cov export --summary-only`.
-pub fn parse_covered(json: &[u8]) -> Result<Vec<String>, String> {
-    #[derive(Deserialize)]
-    struct Export {
-        data: Vec<Data>,
+/// The files of an `llvm-cov export -format=lcov` report that have at least
+/// one executed line. A line reported more than once (generic code has one
+/// record per instance) is executed if any record says so.
+pub fn parse_lcov(text: &str) -> Vec<FileLines> {
+    let mut out: Vec<FileLines> = Vec::new();
+    let mut current: Option<FileLines> = None;
+    for line in text.lines() {
+        if let Some(file) = line.strip_prefix("SF:") {
+            current = Some(FileLines {
+                file: file.to_owned(),
+                exec: BTreeSet::new(),
+                hit: BTreeSet::new(),
+            });
+        } else if let Some(da) = line.strip_prefix("DA:") {
+            let mut parts = da.split(',');
+            if let (Some(f), Some(Ok(n)), Some(count)) = (
+                current.as_mut(),
+                parts.next().map(str::parse::<u32>),
+                parts.next(),
+            ) {
+                f.exec.insert(n);
+                if count.trim() != "0" {
+                    f.hit.insert(n);
+                }
+            }
+        } else if line == "end_of_record"
+            && let Some(f) = current.take()
+            && !f.hit.is_empty()
+        {
+            out.push(f);
+        }
     }
-    #[derive(Deserialize)]
-    struct Data {
-        files: Vec<File>,
-    }
-    #[derive(Deserialize)]
-    struct File {
-        filename: String,
-        summary: Summary,
-    }
-    #[derive(Deserialize)]
-    struct Summary {
-        regions: Count,
-    }
-    #[derive(Deserialize)]
-    struct Count {
-        covered: u64,
-    }
-    let e: Export = serde_json::from_slice(json).map_err(|e| format!("llvm-cov export: {e}"))?;
-    Ok(e.data
-        .into_iter()
-        .flat_map(|d| d.files)
-        .filter(|f| f.summary.regions.covered > 0)
-        .map(|f| f.filename)
-        .collect())
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Partial {
-    commit: String,
-    /// Targets finished, with their tests and what each executed.
-    done: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    out
 }
 
 struct Ctx<'a> {
@@ -233,8 +257,8 @@ impl Ctx<'_> {
         Ok((exe, others))
     }
 
-    /// Runs one test alone and returns whether it passed and the files of
-    /// the repository it executed.
+    /// Runs one test alone and returns whether it passed and the lines of
+    /// the repository's files it executed.
     fn one(&self, exe: &Path, others: &[PathBuf], cwd: &Path, name: &str, dir: &Path) -> Ran {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -278,12 +302,14 @@ impl Ctx<'_> {
                 .args(&raw),
         )?;
         let mut cov = Command::new(&self.tools.cov);
-        cov.args(["export", "--summary-only", "--instr-profile"])
+        cov.args(["export", "-format=lcov", "--instr-profile"])
             .arg(&profdata)
             .arg(exe);
         for o in others {
             cov.arg("-object").arg(o);
         }
+        // Only the repository's own sources: not the dependencies'.
+        cov.arg(self.root);
         let out = cov.output().map_err(|e| format!("llvm-cov: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -291,9 +317,12 @@ impl Ctx<'_> {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let files = parse_covered(&out.stdout)?
+        let files = parse_lcov(&String::from_utf8_lossy(&out.stdout))
             .into_iter()
-            .filter_map(|f| self.relative(&f))
+            .filter_map(|mut f| {
+                f.file = self.relative(&f.file)?;
+                Some(f)
+            })
             .collect();
         let _ = std::fs::remove_dir_all(dir);
         Ok((passed, files))
@@ -309,8 +338,14 @@ impl Ctx<'_> {
         Some(rel.to_string_lossy().replace('\\', "/"))
     }
 
-    /// Every test of one target, `jobs` at a time.
-    fn target(&self, pkg: &Package, t: &Target) -> Result<Vec<(String, Vec<String>)>, String> {
+    /// Every test of one target, `jobs` at a time. The executable lines of
+    /// the files they ran are added to `exec`.
+    fn target(
+        &self,
+        pkg: &Package,
+        t: &Target,
+        exec: &mut BTreeMap<String, BTreeSet<u32>>,
+    ) -> Result<Vec<TestRun>, String> {
         let (exe, others) = self.compile(pkg, t)?;
         let cwd = self.root.join(&pkg.dir);
         let names = parse_list(&output(
@@ -343,11 +378,20 @@ impl Ctx<'_> {
             if !passed {
                 failed.push(name.clone());
             }
-            out.push((name, files));
+            let mut ran = Vec::new();
+            for f in files {
+                exec.entry(f.file.clone()).or_default().extend(&f.exec);
+                ran.push((f.file, map::ranges(&f.hit)));
+            }
+            out.push(TestRun {
+                name,
+                passed,
+                files: ran,
+            });
         }
         if !failed.is_empty() {
-            // What a failing test executed still counts: it is the better
-            // guess, and the map must not lose the test.
+            // What a failing test executed still counts, but it is not
+            // everything it would have executed: the map marks the test.
             eprintln!(
                 "impact: {} test(s) of {} {} did not pass while mapped: {}",
                 failed.len(),
@@ -397,15 +441,21 @@ pub fn build(
     let mut partial: Partial = std::fs::read(&partial_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(|p: &Partial| p.commit == head)
+        .filter(|p: &Partial| p.commit == head && p.version == VERSION)
         .unwrap_or_default();
     partial.commit = head.to_owned();
+    partial.version = VERSION;
     if !partial.done.is_empty() {
         eprintln!(
             "impact: continuing: {} target(s) already mapped at this commit",
             partial.done.len()
         );
     }
+    let mut exec: BTreeMap<String, BTreeSet<u32>> = partial
+        .exec
+        .iter()
+        .map(|(f, r)| (f.clone(), map::lines(r).collect()))
+        .collect();
 
     let todo: Vec<(&Package, &Target)> = ws
         .packages
@@ -424,7 +474,7 @@ pub fn build(
         }
         eprintln!("\n==> [{}/{}] mapping {id}", i + 1, todo.len());
         let at = Instant::now();
-        let tests = ctx.target(pkg, t)?;
+        let tests = ctx.target(pkg, t, &mut exec)?;
         eprintln!(
             "impact: {id}: {} test(s) in {:.0?} (total {:.0?})",
             tests.len(),
@@ -432,6 +482,10 @@ pub fn build(
             started.elapsed()
         );
         partial.done.insert(id, tests);
+        partial.exec = exec
+            .iter()
+            .map(|(f, l)| (f.clone(), map::ranges(l)))
+            .collect();
         let bytes = serde_json::to_vec(&partial).map_err(|e| e.to_string())?;
         std::fs::write(&partial_path, bytes)
             .map_err(|e| format!("{}: {e}", partial_path.display()))?;
@@ -441,6 +495,20 @@ pub fn build(
         .iter()
         .map(|(p, t)| Map::target_id(&p.name, t.kind, &t.name))
         .collect();
+    let map = assemble(head, &partial, &wanted, &exec);
+    let bytes = serde_json::to_vec(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&map_path, bytes).map_err(|e| format!("{}: {e}", map_path.display()))?;
+    let _ = std::fs::remove_file(&partial_path);
+    Ok(map)
+}
+
+/// The map of the finished targets among `wanted`.
+fn assemble(
+    head: &str,
+    partial: &Partial,
+    wanted: &BTreeSet<String>,
+    exec: &BTreeMap<String, BTreeSet<u32>>,
+) -> Map {
     let mut map = Map {
         version: VERSION,
         commit: head.to_owned(),
@@ -448,27 +516,36 @@ pub fn build(
     };
     for (id, tests) in partial.done.iter().filter(|(id, _)| wanted.contains(*id)) {
         map.targets.push(id.clone());
-        for (name, files) in tests {
+        for t in tests {
             let index = map.tests.len() as u32;
-            map.tests.push(format!("{id}::{name}"));
-            for f in files {
-                map.files.entry(f.clone()).or_default().push(index);
+            map.tests.push(format!("{id}::{}", t.name));
+            if !t.passed {
+                map.failed.push(index);
+            }
+            for (file, hit) in &t.files {
+                map.files
+                    .entry(file.clone())
+                    .or_default()
+                    .tests
+                    .push((index, hit.clone()));
             }
         }
     }
-    let bytes = serde_json::to_vec(&map).map_err(|e| e.to_string())?;
-    std::fs::write(&map_path, bytes).map_err(|e| format!("{}: {e}", map_path.display()))?;
-    let _ = std::fs::remove_file(&partial_path);
-    Ok(map)
+    for (file, cov) in &mut map.files {
+        if let Some(lines) = exec.get(file) {
+            cov.exec = map::ranges(lines);
+        }
+    }
+    map
 }
 
-/// How many tests each file selects, largest first: a file that most tests
-/// execute narrows nothing.
+/// How many tests each file selects when the changed lines cannot narrow it,
+/// largest first.
 pub fn stats(map: &Map) -> Vec<(String, usize)> {
     let mut v: Vec<(String, usize)> = map
         .files
         .iter()
-        .map(|(f, t)| (f.clone(), t.len()))
+        .map(|(f, c): (&String, &FileCov)| (f.clone(), c.tests.len()))
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v
@@ -530,26 +607,56 @@ not json"#;
     }
 
     #[test]
-    fn only_files_with_an_executed_region_are_covered() {
-        let json = br#"{"data":[{"files":[
-            {"filename":"/r/src/a.rs","summary":{"regions":{"count":4,"covered":2},"lines":{"covered":3}}},
-            {"filename":"/r/src/b.rs","summary":{"regions":{"count":4,"covered":0}}}],"totals":{}}],"type":"llvm.coverage.json.export","version":"2.0.1"}"#;
-        assert_eq!(parse_covered(json).unwrap(), ["/r/src/a.rs"]);
-        assert!(parse_covered(b"{}").is_err());
+    fn lcov_gives_executable_and_executed_lines_of_files_that_ran() {
+        let text = "SF:/r/src/a.rs\nFN:3,_name\nFNDA:1,_name\nDA:3,1\nDA:4,0\nDA:5,12\nDA:4,2\nLF:3\nLH:2\nend_of_record\n\
+                    SF:/r/src/b.rs\nDA:1,0\nDA:2,0\nend_of_record\n";
+        let files = parse_lcov(text);
+        assert_eq!(files.len(), 1, "a file nothing executed is left out");
+        assert_eq!(files[0].file, "/r/src/a.rs");
+        assert_eq!(files[0].exec.iter().copied().collect::<Vec<_>>(), [3, 4, 5]);
+        // Line 4 has two records (two instances of generic code): one ran.
+        assert_eq!(files[0].hit.iter().copied().collect::<Vec<_>>(), [3, 4, 5]);
     }
 
     #[test]
-    fn stats_put_the_files_most_tests_run_first() {
-        let map = Map {
-            files: [
-                ("a.rs".to_owned(), vec![0]),
-                ("b.rs".to_owned(), vec![0, 1, 2]),
-                ("c.rs".to_owned(), vec![1]),
+    fn the_map_is_assembled_from_the_wanted_targets_and_marks_failed_tests() {
+        let run = |name: &str, passed: bool, files: &[(&str, &[u32])]| TestRun {
+            name: name.into(),
+            passed,
+            files: files
+                .iter()
+                .map(|(f, r)| ((*f).to_owned(), r.to_vec()))
+                .collect(),
+        };
+        let partial = Partial {
+            version: VERSION,
+            commit: "c".into(),
+            done: [
+                (
+                    "a/test/t".to_owned(),
+                    vec![
+                        run("x", true, &[("a/src/lib.rs", &[1, 3])]),
+                        run("y", false, &[("a/src/lib.rs", &[7, 7])]),
+                    ],
+                ),
+                (
+                    "b/lib/b".to_owned(),
+                    vec![run("z", true, &[("b/src/lib.rs", &[1, 1])])],
+                ),
             ]
             .into(),
-            ..Map::default()
+            exec: BTreeMap::new(),
         };
-        assert_eq!(stats(&map)[0], ("b.rs".to_owned(), 3));
-        assert_eq!(stats(&map)[1].0, "a.rs");
+        let exec: BTreeMap<String, BTreeSet<u32>> =
+            [("a/src/lib.rs".to_owned(), [1, 2, 3, 7, 8].into())].into();
+        let map = assemble("c", &partial, &["a/test/t".to_owned()].into(), &exec);
+        assert_eq!(map.targets, ["a/test/t"]);
+        assert_eq!(map.tests, ["a/test/t::x", "a/test/t::y"]);
+        assert_eq!(map.failed, [1]);
+        let cov = &map.files["a/src/lib.rs"];
+        assert_eq!(cov.exec, [1, 3, 7, 8]);
+        assert_eq!(cov.tests, [(0, vec![1, 3]), (1, vec![7, 7])]);
+        assert!(!map.files.contains_key("b/src/lib.rs"));
+        assert_eq!(stats(&map), [("a/src/lib.rs".to_owned(), 2)]);
     }
 }

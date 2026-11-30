@@ -62,6 +62,11 @@ pub struct Map {
     pub target_dir: String,
     /// `map build` stops a test that runs longer than this.
     pub test_timeout_secs: u64,
+    /// When a file changes, also run whole the test targets the map was not
+    /// built from in the packages that depend on the file's package. Off:
+    /// only those of the file's own package (other packages' tests are left
+    /// to the full suite).
+    pub unmapped_users: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,6 +124,7 @@ impl Default for Map {
             max_age_commits: 200,
             target_dir: ".impact/target".into(),
             test_timeout_secs: 600,
+            unmapped_users: true,
         }
     }
 }

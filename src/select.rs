@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::config::Config;
 use crate::glob;
 use crate::graph::Dependents;
-use crate::map::{Map, TestId};
+use crate::map::{Change, Map, TestId};
 use crate::workspace::{Kind, Package, Workspace, module_path, under};
 
 /// Above this many name filters a target runs whole: the command line stays
@@ -48,6 +48,9 @@ pub struct Inputs<'a> {
     pub map: Option<&'a Map>,
     /// Whether the file at this path has tests in it.
     pub has_tests: &'a dyn Fn(&str) -> bool,
+    /// What changed in the file at this path since the map's commit, in
+    /// that commit's line numbers; `None` when unknown.
+    pub changes: &'a dyn Fn(&str) -> Option<Vec<Change>>,
 }
 
 pub fn select(inp: &Inputs<'_>) -> Selection {
@@ -233,8 +236,14 @@ impl Selector<'_> {
         let depth = self.inp.cfg.graph.depth;
         let mut narrowed = false;
         if let Some(map) = self.inp.map {
-            if let Some(tests) = map.tests_for(f) {
-                self.add_tests(&tests, &format!("ran {f} when the coverage map was built"));
+            let changes = (self.inp.changes)(f);
+            if let Some(hit) = map.tests_for_changes(f, changes.as_deref()) {
+                let reason = if hit.by_line {
+                    format!("ran the changed lines of {f} when the coverage map was built")
+                } else {
+                    format!("ran {f} when the coverage map was built")
+                };
+                self.add_tests(&hit.tests, &reason);
                 narrowed = true;
             } else if let Some(g) = self.inp.graph {
                 // No test ran the file itself (types only, or new): the
@@ -300,7 +309,14 @@ impl Selector<'_> {
         let ws = self.inp.ws;
         let mut users = ws.users_of(&pkg.name);
         users.insert(pkg.name.clone());
-        for q in ws.packages.iter().filter(|q| users.contains(&q.name)) {
+        // Whose unmapped targets run whole: every user's, or only the
+        // package's own.
+        let whole: std::collections::BTreeSet<String> = if self.inp.cfg.map.unmapped_users {
+            users.clone()
+        } else {
+            [pkg.name.clone()].into()
+        };
+        for q in ws.packages.iter().filter(|q| whole.contains(&q.name)) {
             for t in &q.targets {
                 if !map.has_target(&q.name, t.kind, &t.name) {
                     let reason = format!("not in the coverage map, and {f} changed");
@@ -308,6 +324,17 @@ impl Selector<'_> {
                 }
             }
         }
+        // A test that did not pass while the map was built stopped early:
+        // what it runs is not all in the map.
+        let failed: Vec<TestId<'_>> = map
+            .failed_tests()
+            .into_iter()
+            .filter(|t| users.contains(t.package))
+            .collect();
+        self.add_tests(
+            &failed,
+            &format!("did not pass when the coverage map was built, and {f} changed"),
+        );
     }
 
     /// The unit tests inside source file `f`.
@@ -469,7 +496,7 @@ mod tests {
 
     fn map() -> Map {
         serde_json::from_str(
-            r#"{"version":1,"commit":"c",
+            r#"{"version":2,"commit":"c",
               "targets":["api/lib/api","api/test/grants","api/test/it","api/test/keys","cli/bin/cli","cli/test/flow"],
               "tests":[
                 "api/test/grants::grant_is_listed",
@@ -477,8 +504,8 @@ mod tests {
                 "cli/test/flow::flow_apply",
                 "gone/test/old::x"],
               "files":{
-                "crates/api/src/ops.rs":[0,1,2,3],
-                "crates/api/src/rest.rs":[0,2]}}"#,
+                "crates/api/src/ops.rs":{"exec":[1,20],"tests":[[0,[1,5]],[1,[6,10]],[2,[11,15]],[3,[1,1]]]},
+                "crates/api/src/rest.rs":{"exec":[1,20],"tests":[[0,[1,10]],[2,[5,20]]]}}}"#,
         )
         .unwrap()
     }
@@ -488,6 +515,16 @@ mod tests {
         graph: Option<&dyn Dependents>,
         map: Option<&Map>,
         cfg: &Config,
+    ) -> Selection {
+        run_with(changed, graph, map, cfg, &|_| None)
+    }
+
+    fn run_with(
+        changed: &[&str],
+        graph: Option<&dyn Dependents>,
+        map: Option<&Map>,
+        cfg: &Config,
+        changes: &dyn Fn(&str) -> Option<Vec<Change>>,
     ) -> Selection {
         let ws = ws();
         let changed: Vec<String> = changed.iter().map(|s| (*s).to_owned()).collect();
@@ -500,6 +537,7 @@ mod tests {
             graph,
             map,
             has_tests: &has_tests,
+            changes,
         })
     }
 
@@ -646,6 +684,16 @@ mod tests {
                 "cli/test/flow=flow_apply"
             ]
         );
+        // With `unmapped_users` off, only the changed package's own.
+        let mut cfg = Config::default();
+        cfg.map.unmapped_users = false;
+        let s = run(&["crates/api/src/rest.rs"], None, Some(&m), &cfg);
+        assert!(
+            !keys(&s).contains(&"cli/bin/cli=*".to_owned()),
+            "{:?}",
+            keys(&s)
+        );
+        assert!(keys(&s).contains(&"api/test/keys=*".to_owned()));
         // A change in cli does not reach api's unmapped targets.
         let s = run(
             &["crates/cli/src/plain.rs"],
@@ -772,20 +820,113 @@ mod tests {
     }
 
     #[test]
+    fn changed_lines_narrow_to_the_tests_that_executed_them() {
+        let m = map();
+        let change = |start, count| Change {
+            start,
+            count,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+        };
+        let f = "crates/api/src/rest.rs";
+        // Lines 12-13: only the CLI test ran them.
+        let s = run_with(&[f], None, Some(&m), &Config::default(), &|_| {
+            Some(vec![change(12, 2)])
+        });
+        assert_eq!(keys(&s), ["cli/test/flow=flow_apply"]);
+        // Lines 6-7: both.
+        let s = run_with(&[f], None, Some(&m), &Config::default(), &|_| {
+            Some(vec![change(6, 2)])
+        });
+        assert_eq!(
+            keys(&s),
+            [
+                "api/test/grants=grant_is_listed",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        // A declaration: every test that ran the file.
+        let decl = Change {
+            declares: true,
+            ..change(12, 1)
+        };
+        let s = run_with(&[f], None, Some(&m), &Config::default(), &|_| {
+            Some(vec![decl.clone()])
+        });
+        assert_eq!(keys(&s).len(), 2);
+        // Only comments changed: nothing but the doc tests of the package.
+        let trivial = Change {
+            trivial: true,
+            ..change(12, 1)
+        };
+        let s = run_with(&[f], None, Some(&m), &Config::default(), &|_| {
+            Some(vec![trivial.clone()])
+        });
+        assert!(keys(&s).is_empty(), "{:?}", keys(&s));
+        assert!(s.doc.contains_key("api"));
+    }
+
+    #[test]
+    fn a_test_that_failed_while_mapped_runs_whenever_its_package_or_a_dependency_changes() {
+        let mut m = map();
+        m.failed = vec![2]; // cli/test/flow::flow_apply
+        let change = Change {
+            start: 2,
+            count: 1,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+        };
+        // Line 2 of rest.rs: only the grants test ran it, but cli depends on api.
+        let s = run_with(
+            &["crates/api/src/rest.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+            &|_| Some(vec![change.clone()]),
+        );
+        assert_eq!(
+            keys(&s),
+            [
+                "api/test/grants=grant_is_listed",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        // A failed test of api is not pulled in by a change in cli.
+        m.failed = vec![0];
+        let s = run(
+            &["crates/cli/src/plain.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert!(
+            keys(&s).iter().all(|k| k.starts_with("cli/")),
+            "{:?}",
+            keys(&s)
+        );
+    }
+
+    #[test]
     fn many_filters_become_the_whole_target() {
         let tests: Vec<String> = (0..=MAX_FILTERS)
             .map(|i| format!("api/test/grants::t{i}"))
             .collect();
         let m = Map {
-            version: 1,
+            version: 2,
             commit: "c".into(),
             targets: map().targets,
             files: [(
                 "crates/api/src/rest.rs".to_owned(),
-                (0..tests.len() as u32).collect(),
+                crate::map::FileCov {
+                    exec: vec![1, 9],
+                    tests: (0..tests.len() as u32).map(|i| (i, vec![1, 9])).collect(),
+                },
             )]
             .into(),
             tests,
+            failed: Vec::new(),
         };
         let s = run(
             &["crates/api/src/rest.rs"],

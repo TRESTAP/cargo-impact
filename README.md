@@ -100,6 +100,7 @@ path = ".impact/map.json"
 max_age_commits = 200
 target_dir = ".impact/target"
 test_timeout_secs = 600
+unmapped_users = true   # false: unmapped targets run whole only in the changed file's own package
 
 [run]
 wrapper = []        # put in front of every `cargo test`

@@ -1,32 +1,66 @@
 //! The coverage map: for each source file, the tests that executed it when
-//! the map was built. Built on the base branch (`cargo impact map build`).
+//! the map was built, and which of its lines each one executed. Built on the
+//! base branch (`cargo impact map build`).
 //!
 //! A test is named `PACKAGE/KIND/TARGET::TEST`, for example
 //! `trestap-api/test/invitations::invite_list_accept` or
 //! `trestap-api/lib/trestap_api::fair::tests::a_freed_place_goes_to_the_poorest`
 //! (TARGET is the target's name, TEST the name `cargo test` prints).
+//!
+//! Lines are kept as flat lists of inclusive ranges: `[3, 5, 9, 9]` is lines
+//! 3 to 5 and line 9.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::Kind;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Map {
     pub version: u32,
-    /// The commit the map was built at.
+    /// The commit the map was built at; line numbers are that commit's.
     pub commit: String,
     /// The test targets the map was built from, as `PACKAGE/KIND/TARGET`.
     /// What a target outside this list runs is unknown.
     #[serde(default)]
     pub targets: Vec<String>,
     pub tests: Vec<String>,
-    /// File path to indexes into `tests`.
-    pub files: BTreeMap<String, Vec<u32>>,
+    /// Indexes of tests that did not pass while the map was built. What they
+    /// would have executed after the failure is unknown.
+    #[serde(default)]
+    pub failed: Vec<u32>,
+    pub files: BTreeMap<String, FileCov>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCov {
+    /// The lines that hold executable code.
+    pub exec: Vec<u32>,
+    /// Each test that executed the file (index into `tests`) with the lines
+    /// it executed.
+    pub tests: Vec<(u32, Vec<u32>)>,
+}
+
+/// One changed place of a file, in the line numbers of the map's commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The first old line replaced or removed; for an insertion, the old
+    /// line it comes after (0: at the top).
+    pub start: u32,
+    /// How many old lines were replaced or removed; 0 for an insertion.
+    pub count: u32,
+    /// Only blank lines and comments differ.
+    pub trivial: bool,
+    /// A changed line declares something (a type, an impl, an attribute, an
+    /// import...): what that affects cannot be read from executed lines.
+    pub declares: bool,
+    /// The new lines begin a function. Inserted where no code is (between
+    /// items), that is a new function, which only other changes can reach.
+    pub new_fn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,23 +85,126 @@ impl<'a> TestId<'a> {
     }
 }
 
+/// Sorted line numbers as a flat list of inclusive ranges.
+pub fn ranges(lines: &BTreeSet<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for &l in lines {
+        match out.last_mut() {
+            Some(end) if *end + 1 == l => *end = l,
+            _ => out.extend([l, l]),
+        }
+    }
+    out
+}
+
+/// The lines of a flat range list.
+pub fn lines(ranges: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    ranges.chunks_exact(2).flat_map(|r| r[0]..=r[1])
+}
+
+/// Whether any line of `from..=to` is in the flat range list.
+pub fn overlaps(ranges: &[u32], from: u32, to: u32) -> bool {
+    ranges.chunks_exact(2).any(|r| r[0] <= to && from <= r[1])
+}
+
+/// The last line at or before `line`, and the first at or after it.
+fn nearest(ranges: &[u32], line: u32) -> (Option<u32>, Option<u32>) {
+    let mut before = None;
+    let mut after = None;
+    for r in ranges.chunks_exact(2) {
+        if r[0] <= line {
+            before = Some(r[1].min(line));
+        }
+        if after.is_none() && r[1] >= line {
+            after = Some(r[0].max(line));
+        }
+    }
+    (before, after)
+}
+
+impl FileCov {
+    /// The tests (indexes) a set of changes can affect; `None` when that
+    /// cannot be told from lines and every test that executed the file must
+    /// run.
+    pub fn affected(&self, changes: &[Change]) -> Option<BTreeSet<u32>> {
+        let mut out = BTreeSet::new();
+        for c in changes {
+            if c.trivial {
+                continue;
+            }
+            if c.declares {
+                return None;
+            }
+            // The lines whose execution means "this test passes through the
+            // changed place".
+            let spans: Vec<(u32, u32)> = if c.count > 0 {
+                let (from, to) = (c.start, c.start + c.count - 1);
+                if !overlaps(&self.exec, from, to) {
+                    // Changed lines without executable code and not a
+                    // comment: not something executed lines can answer.
+                    return None;
+                }
+                vec![(from, to)]
+            } else if overlaps(&self.exec, c.start, c.start + 1) {
+                // New lines inside code, between `start` and `start + 1`: a
+                // test passes there if it executed the code just before or
+                // just after.
+                let (before, _) = nearest(&self.exec, c.start);
+                let (_, after) = nearest(&self.exec, c.start + 1);
+                before.into_iter().chain(after).map(|l| (l, l)).collect()
+            } else if c.new_fn {
+                continue;
+            } else {
+                // New lines where no code is, and not a function: a field, a
+                // variant, a constant.
+                return None;
+            };
+            if spans.is_empty() {
+                return None;
+            }
+            for (test, hit) in &self.tests {
+                if spans.iter().any(|(a, b)| overlaps(hit, *a, *b)) {
+                    out.insert(*test);
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// What `Map::tests_for_changes` found.
+pub struct Affected<'a> {
+    pub tests: Vec<TestId<'a>>,
+    /// The answer came from changed lines; otherwise it is every test that
+    /// executed the file.
+    pub by_line: bool,
+}
+
 impl Map {
+    /// `Ok(None)` when there is no file; `Err` for a file this version
+    /// cannot read (the caller goes on without a map).
     pub fn load(path: &Path) -> Result<Option<Map>, String> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let map: Map =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        if map.version != VERSION {
+        #[derive(Deserialize)]
+        struct Head {
+            version: u32,
+        }
+        let head: Head =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if head.version != VERSION {
             return Err(format!(
-                "{}: version {} (this tool reads version {VERSION}); rebuild the map",
+                "{} has version {} (this tool reads version {VERSION}): rebuild it",
                 path.display(),
-                map.version
+                head.version
             ));
         }
-        Ok(Some(map))
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn target_id(package: &str, kind: Kind, target: &str) -> String {
@@ -79,21 +216,72 @@ impl Map {
         self.targets.contains(&id)
     }
 
+    fn ids<'a>(&'a self, indexes: impl Iterator<Item = u32>) -> Vec<TestId<'a>> {
+        indexes
+            .filter_map(|i| self.tests.get(i as usize))
+            .filter_map(|t| TestId::parse(t))
+            .collect()
+    }
+
     /// The tests that executed `file`; `None` when the map has no entry.
     pub fn tests_for(&self, file: &str) -> Option<Vec<TestId<'_>>> {
-        let idx = self.files.get(file)?;
-        Some(
-            idx.iter()
-                .filter_map(|i| self.tests.get(*i as usize))
-                .filter_map(|t| TestId::parse(t))
-                .collect(),
-        )
+        let f = self.files.get(file)?;
+        Some(self.ids(f.tests.iter().map(|(i, _)| *i)))
+    }
+
+    /// The tests that `changes` of `file` can affect; without changes
+    /// (unknown), or when lines cannot answer, every test that executed the
+    /// file. `None` when the map has no entry for the file.
+    pub fn tests_for_changes(
+        &self,
+        file: &str,
+        changes: Option<&[Change]>,
+    ) -> Option<Affected<'_>> {
+        let f = self.files.get(file)?;
+        match changes.and_then(|c| f.affected(c)) {
+            Some(tests) => Some(Affected {
+                tests: self.ids(tests.into_iter()),
+                by_line: true,
+            }),
+            None => Some(Affected {
+                tests: self.ids(f.tests.iter().map(|(i, _)| *i)),
+                by_line: false,
+            }),
+        }
+    }
+
+    /// The tests that did not pass while the map was built.
+    pub fn failed_tests(&self) -> Vec<TestId<'_>> {
+        self.ids(self.failed.iter().copied())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(start: u32, count: u32) -> Change {
+        Change {
+            start,
+            count,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+        }
+    }
+
+    /// Lines 10-20 are a handler only test 0 runs, 30-40 one only test 1
+    /// runs, 50-52 set-up both run; 1-9 and the gaps hold no code.
+    fn file() -> FileCov {
+        FileCov {
+            exec: vec![10, 20, 30, 40, 50, 52],
+            tests: vec![(0, vec![10, 20, 50, 52]), (1, vec![30, 35, 50, 52])],
+        }
+    }
+
+    fn affected(changes: &[Change]) -> Option<Vec<u32>> {
+        file().affected(changes).map(|s| s.into_iter().collect())
+    }
 
     #[test]
     fn test_ids_parse() {
@@ -112,12 +300,102 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_an_entry_is_none() {
-        let map: Map = serde_json::from_str(
-            r#"{"version":1,"commit":"c","tests":["a/test/t::x","a/test/t::y"],"files":{"a/src/lib.rs":[1]}}"#,
+    fn ranges_round_trip() {
+        let set: BTreeSet<u32> = [3, 4, 5, 9, 11, 12].into();
+        let r = ranges(&set);
+        assert_eq!(r, [3, 5, 9, 9, 11, 12]);
+        assert_eq!(lines(&r).collect::<BTreeSet<u32>>(), set);
+        assert!(
+            overlaps(&r, 5, 8)
+                && overlaps(&r, 1, 3)
+                && !overlaps(&r, 6, 8)
+                && !overlaps(&r, 13, 99)
+        );
+    }
+
+    #[test]
+    fn a_changed_line_selects_the_tests_that_executed_it() {
+        assert_eq!(affected(&[change(12, 2)]), Some(vec![0]));
+        assert_eq!(affected(&[change(33, 1)]), Some(vec![1]));
+        assert_eq!(affected(&[change(51, 1)]), Some(vec![0, 1]));
+        assert_eq!(affected(&[change(12, 1), change(33, 1)]), Some(vec![0, 1]));
+        // Executable, but no test ran it: nothing to run for it.
+        assert_eq!(affected(&[change(38, 2)]), Some(vec![]));
+    }
+
+    #[test]
+    fn an_insertion_selects_the_tests_that_pass_either_side_of_it() {
+        // After line 15, inside the first handler.
+        assert_eq!(affected(&[change(15, 0)]), Some(vec![0]));
+        // Right after the first handler's last line: the code before it
+        // (test 0) and the next code after it (test 1).
+        assert_eq!(affected(&[change(20, 0)]), Some(vec![0, 1]));
+        // Between the handlers, where no code is: a new function there is
+        // reached only through other changes; anything else is unknown.
+        let new_fn = Change {
+            new_fn: true,
+            ..change(25, 0)
+        };
+        assert_eq!(affected(&[new_fn]), Some(vec![]));
+        assert_eq!(affected(&[change(25, 0)]), None);
+        assert_eq!(affected(&[change(0, 0)]), None);
+    }
+
+    #[test]
+    fn what_lines_cannot_answer_falls_back_to_the_whole_file() {
+        // Changed lines that hold no executable code (a type, a constant).
+        assert_eq!(affected(&[change(3, 2)]), None);
+        // A declaration among the changed lines, wherever it is.
+        let decl = Change {
+            declares: true,
+            ..change(12, 1)
+        };
+        assert_eq!(affected(&[decl]), None);
+        // Comments and blank lines change nothing.
+        let trivial = Change {
+            trivial: true,
+            ..change(3, 2)
+        };
+        assert_eq!(affected(std::slice::from_ref(&trivial)), Some(vec![]));
+        assert_eq!(affected(&[trivial, change(33, 1)]), Some(vec![1]));
+        // A file with no executable line at all.
+        assert_eq!(FileCov::default().affected(&[change(1, 0)]), None);
+    }
+
+    #[test]
+    fn the_map_answers_by_line_or_by_file() {
+        let map = Map {
+            version: VERSION,
+            tests: vec!["a/test/t::x".into(), "a/test/t::y".into()],
+            failed: vec![1],
+            files: [("a/src/lib.rs".to_owned(), file())].into(),
+            ..Map::default()
+        };
+        let hit = map
+            .tests_for_changes("a/src/lib.rs", Some(&[change(12, 1)]))
+            .unwrap();
+        assert!(hit.by_line);
+        assert_eq!(hit.tests.iter().map(|t| t.test).collect::<Vec<_>>(), ["x"]);
+        let all = map.tests_for_changes("a/src/lib.rs", None).unwrap();
+        assert!(!all.by_line);
+        assert_eq!(all.tests.len(), 2);
+        assert_eq!(map.tests_for("a/src/lib.rs").unwrap().len(), 2);
+        assert!(map.tests_for_changes("a/src/other.rs", None).is_none());
+        assert_eq!(map.failed_tests()[0].test, "y");
+    }
+
+    #[test]
+    fn a_map_of_another_version_is_refused_with_a_reason() {
+        let dir = std::env::temp_dir().join(format!("cargo-impact-mapv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("map.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"commit":"c","tests":[],"files":{"a.rs":[0]}}"#,
         )
         .unwrap();
-        assert_eq!(map.tests_for("a/src/lib.rs").unwrap()[0].test, "y");
-        assert!(map.tests_for("a/src/other.rs").is_none());
+        assert!(Map::load(&path).unwrap_err().contains("version 1"));
+        assert!(Map::load(&dir.join("none.json")).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

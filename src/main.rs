@@ -195,12 +195,15 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         let path = std::env::var_os("CARGO_IMPACT_MAP")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join(&ctx.cfg.map.path));
-        match map::Map::load(&path)? {
-            None => (
+        match map::Map::load(&path) {
+            // A map this version cannot read is like no map: the selection
+            // is wider, never wrong.
+            Err(e) => (None, format!("not used: {e}")),
+            Ok(None) => (
                 None,
                 format!("none at {} (whole packages run)", ctx.cfg.map.path),
             ),
-            Some(m) => match ctx.repo.commits_since(&m.commit) {
+            Ok(Some(m)) => match ctx.repo.commits_since(&m.commit) {
                 None => (
                     None,
                     format!(
@@ -239,6 +242,11 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
 
     let has_tests =
         |f: &str| std::fs::read_to_string(root.join(f)).is_ok_and(|t| has_test_attribute(&t));
+    // What changed in a file since the map's commit, in that commit's lines.
+    let changes = |f: &str| {
+        map.as_ref()
+            .and_then(|m| ctx.repo.changes_since(&m.commit, f))
+    };
     let selection = select::select(&select::Inputs {
         ws: &ws,
         cfg: &ctx.cfg,
@@ -246,6 +254,7 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         graph: graph.as_ref().map(|g| g as &dyn graph::Dependents),
         map: map.as_ref(),
         has_tests: &has_tests,
+        changes: &changes,
     });
     if !selection.errors.is_empty() {
         return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
