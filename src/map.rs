@@ -63,6 +63,9 @@ pub struct Change {
     pub new_fn: bool,
     /// How many lines the change put in the place of the old ones.
     pub new_count: u32,
+    /// A changed line is a doc comment (`///`, `//!`): it may hold a doc
+    /// test.
+    pub doc: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +302,7 @@ mod tests {
             declares: false,
             new_fn: false,
             new_count: 0,
+            doc: false,
         }
     }
 
@@ -349,6 +353,7 @@ mod tests {
     fn lines_move_with_the_changes_before_them_and_changed_lines_go() {
         let c = |start, count, new_count| Change {
             new_count,
+            doc: false,
             ..change(start, count)
         };
         // Lines 1-10; two lines inserted after 3, lines 6-7 replaced by one.

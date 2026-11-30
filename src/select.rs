@@ -236,17 +236,48 @@ impl Selector<'_> {
         }
         for t in owners {
             let module = module_path(t.dir(), f).filter(|_| (self.inp.has_tests)(f));
-            match module {
-                Some(m) if self.used_only_by(f, &t.src) => {
-                    self.add_filter(&pkg.name, Kind::Test, &t.name, &format!("{m}::"), reason);
-                }
-                _ => self.add_all(
-                    pkg,
-                    Kind::Test,
-                    &t.name,
-                    &format!("{reason} (other test modules may use it)"),
-                ),
+            if let Some(m) = &module
+                && self.used_only_by(f, &t.src)
+            {
+                self.add_filter(&pkg.name, Kind::Test, &t.name, &format!("{m}::"), reason);
+                continue;
             }
+            // With a map that has the target: the file's own tests (the
+            // map may not know the new ones) and the tests that ran its
+            // changed lines, whichever module they are in. A use of the
+            // file that is new since the map is a change of the file that
+            // uses it, which is selected for itself.
+            let mapped = self
+                .inp
+                .map
+                .filter(|m| m.has_target(&pkg.name, Kind::Test, &t.name));
+            if let Some(map) = mapped {
+                let changes = (self.inp.changes)(f);
+                let ran = map.tests_for_changes(f, changes.as_deref());
+                if module.is_some() || ran.is_some() {
+                    if let Some(m) = &module {
+                        self.add_filter(&pkg.name, Kind::Test, &t.name, &format!("{m}::"), reason);
+                    }
+                    if let Some(hit) = ran {
+                        let tests: Vec<TestId<'_>> = hit
+                            .tests
+                            .into_iter()
+                            .filter(|x| x.package == pkg.name)
+                            .collect();
+                        self.add_tests(
+                            &tests,
+                            &format!("{reason} (ran it when the coverage map was built)"),
+                        );
+                    }
+                    continue;
+                }
+            }
+            self.add_all(
+                pkg,
+                Kind::Test,
+                &t.name,
+                &format!("{reason} (other test modules may use it)"),
+            );
         }
     }
 
@@ -263,6 +294,27 @@ impl Selector<'_> {
     fn source_file(&mut self, pkg: &Package, f: &str) {
         let depth = self.inp.cfg.graph.depth;
         let mut narrowed = false;
+        // Only comments, blank lines and imports differ: no test can tell,
+        // except a doc test when a doc comment changed.
+        if self.inp.map.is_some()
+            && let Some(c) = (self.inp.changes)(f)
+            && !c.is_empty()
+            && c.iter().all(|h| h.trivial)
+        {
+            if c.iter().any(|h| h.doc) && pkg.has_lib() && self.inp.cfg.run.doc_tests {
+                self.out
+                    .doc
+                    .entry(pkg.name.clone())
+                    .or_default()
+                    .insert(format!("a doc comment of {f} changed"));
+            } else {
+                self.out.skipped.push((
+                    f.to_owned(),
+                    "only comments, blank lines or imports changed".into(),
+                ));
+            }
+            return;
+        }
         if let Some(map) = self.inp.map {
             let changes = (self.inp.changes)(f);
             if let Some(hit) = map.tests_for_changes(f, changes.as_deref()) {
@@ -919,6 +971,7 @@ mod tests {
             declares: false,
             new_fn: false,
             new_count: 0,
+            doc: false,
         };
         let f = "crates/api/src/rest.rs";
         // Lines 12-13: only the CLI test ran them.
@@ -946,13 +999,24 @@ mod tests {
             Some(vec![decl.clone()])
         });
         assert_eq!(keys(&s).len(), 2);
-        // Only comments changed: nothing but the doc tests of the package.
+        // Only comments changed: nothing at all.
         let trivial = Change {
             trivial: true,
             ..change(12, 1)
         };
         let s = run_with(&[f], None, Some(&m), &Config::default(), &|_| {
             Some(vec![trivial.clone()])
+        });
+        assert!(keys(&s).is_empty(), "{:?}", keys(&s));
+        assert!(s.doc.is_empty(), "{:?}", s.doc);
+        assert_eq!(s.skipped.len(), 1);
+        // A doc comment changed: the doc tests of the package, nothing else.
+        let doc = Change {
+            doc: true,
+            ..trivial.clone()
+        };
+        let s = run_with(&[f], None, Some(&m), &Config::default(), &|_| {
+            Some(vec![doc.clone()])
         });
         assert!(keys(&s).is_empty(), "{:?}", keys(&s));
         assert!(s.doc.contains_key("api"));
@@ -969,6 +1033,7 @@ mod tests {
             declares: false,
             new_fn: false,
             new_count: 0,
+            doc: false,
         };
         // Line 2 of rest.rs: only the grants test ran it, but cli depends on api.
         let s = run_with(
@@ -1010,6 +1075,7 @@ mod tests {
             declares: false,
             new_fn: false,
             new_count: 0,
+            doc: false,
         };
         // Since the map: a test was added to api's keys target and to cli's
         // flow target; a helper without tests and a document changed too.
@@ -1075,6 +1141,7 @@ mod tests {
             start: 0,
             count: 0,
             new_count: 40,
+            doc: false,
             trivial: false,
             declares: true,
             new_fn: false,
@@ -1093,6 +1160,7 @@ mod tests {
             start: 12,
             count: 0,
             new_count: 1,
+            doc: false,
             trivial: false,
             declares: false,
             new_fn: false,

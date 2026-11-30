@@ -967,6 +967,7 @@ not json"#;
             start,
             count,
             new_count,
+            doc: false,
             trivial: false,
             declares: false,
             new_fn: false,

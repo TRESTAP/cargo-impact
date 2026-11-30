@@ -315,6 +315,7 @@ fn hunks(diff: &str) -> Vec<Hunk> {
                     declares: false,
                     new_fn: false,
                     new_count,
+                    doc: false,
                 },
                 new_start,
             });
@@ -330,6 +331,9 @@ fn hunks(diff: &str) -> Vec<Hunk> {
             _ => continue,
         };
         let text = text.trim();
+        if text.starts_with("///") || text.starts_with("//!") {
+            hunk.doc = true;
+        }
         if text.is_empty() || text.starts_with("//") || harmless(text) {
             continue;
         }
