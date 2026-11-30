@@ -246,7 +246,9 @@ impl Selector<'_> {
                 } else {
                     format!("ran {f} when the coverage map was built")
                 };
-                self.add_tests(&hit.tests, &reason);
+                let own = |t: &TestId<'_>| self.inp.cfg.map.other_packages || t.package == pkg.name;
+                let tests: Vec<TestId<'_>> = hit.tests.into_iter().filter(own).collect();
+                self.add_tests(&tests, &reason);
                 narrowed = true;
             } else if let Some(g) = self.inp.graph {
                 // No test ran the file itself (types only, or new): the
@@ -310,7 +312,11 @@ impl Selector<'_> {
     /// unknown, so they run whole.
     fn unmapped(&mut self, map: &Map, pkg: &Package, f: &str) {
         let ws = self.inp.ws;
-        let mut users = ws.users_of(&pkg.name);
+        let mut users = if self.inp.cfg.map.other_packages {
+            ws.users_of(&pkg.name)
+        } else {
+            std::collections::BTreeSet::new()
+        };
         users.insert(pkg.name.clone());
         // Whose unmapped targets run whole: every user's, or only the
         // package's own.
@@ -996,6 +1002,19 @@ mod tests {
             "{:?}",
             keys(&s)
         );
+        SINCE.with(|s| s.borrow_mut().clear());
+    }
+
+    #[test]
+    fn with_other_packages_off_a_change_selects_only_tests_of_its_own_package() {
+        let mut m = map();
+        m.failed = vec![2]; // cli/test/flow::flow_apply
+        let mut cfg = Config::default();
+        cfg.map.other_packages = false;
+        SINCE.with(|s| *s.borrow_mut() = vec!["crates/cli/tests/flow.rs".to_owned()]);
+        // rest.rs was run by a test of api and one of cli.
+        let s = run(&["crates/api/src/rest.rs"], None, Some(&m), &cfg);
+        assert_eq!(keys(&s), ["api/test/grants=grant_is_listed"]);
         SINCE.with(|s| s.borrow_mut().clear());
     }
 

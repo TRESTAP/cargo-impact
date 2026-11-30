@@ -67,6 +67,10 @@ pub struct Map {
     /// only those of the file's own package (other packages' tests are left
     /// to the full suite).
     pub unmapped_users: bool,
+    /// Whether a changed file selects the mapped tests of other packages
+    /// that executed it. Off: only tests of the file's own package (other
+    /// packages' tests are left to the full suite).
+    pub other_packages: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +129,7 @@ impl Default for Map {
             target_dir: ".impact/target".into(),
             test_timeout_secs: 600,
             unmapped_users: true,
+            other_packages: true,
         }
     }
 }

@@ -150,6 +150,7 @@ max_age_commits = 200
 target_dir = ".impact/target"
 test_timeout_secs = 600
 unmapped_users = true   # false: unmapped targets run whole only in the changed file's own package
+other_packages = true   # false: a changed file selects only tests of its own package
 
 [run]
 wrapper = []        # put in front of every `cargo test`
