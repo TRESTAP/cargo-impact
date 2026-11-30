@@ -112,6 +112,29 @@ impl Repo {
             .collect())
     }
 
+    /// The files touched by the commits of `from..head` that are not on
+    /// `base`; of a merge commit, the files that differ from every parent.
+    fn own_files(&self, from: &str, head: &str, base: &str) -> Result<BTreeSet<String>, String> {
+        Ok(self
+            .git(&[
+                "log",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-c",
+                "-z",
+                head,
+                "--not",
+                from,
+                base,
+            ])?
+            .split(['\0', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn committed(&self, from: &str, head: &str) -> Result<Vec<String>, String> {
         self.zlist(&["diff", "--name-only", "--no-renames", "-z", from, head])
     }
@@ -151,7 +174,18 @@ impl Repo {
         // Either start is a tested state; the nearer one leaves less to test.
         let mut best: Option<(Start, Vec<String>)> = None;
         for start in candidates {
-            let files = self.committed(start.commit(), &head)?;
+            let mut files = self.committed(start.commit(), &head)?;
+            // Since the marker the branch may have merged the base branch:
+            // what came in with that merge was tested where it was made and
+            // is not this branch's work. Only files that the branch's own
+            // commits touched (for a merge: what it resolved by hand) count.
+            if matches!(start, Start::Marker(_))
+                && branch.as_deref() != Some(base)
+                && self.rev(base).is_some()
+                && let Ok(own) = self.own_files(start.commit(), &head, base)
+            {
+                files.retain(|f| own.contains(f));
+            }
             if best.as_ref().is_none_or(|(_, f)| files.len() < f.len()) {
                 best = Some((start, files));
             }
@@ -573,8 +607,9 @@ mod tests {
         assert!(matches!(u.start, Start::Base(_)));
         assert_eq!(u.files, ["b.rs"]);
 
-        // main moves on and is merged in: its files were tested there, so
-        // the merge base (main's tip) is the nearer start, not the marker.
+        // main moves on and is merged in: its files were tested there and
+        // are not the branch's work, so since the marker nothing is
+        // untested.
         f.repo.mark("card", &u.head).unwrap();
         f.git(&["checkout", "--quiet", "main"]);
         f.commit("m1.rs", "x");
@@ -582,10 +617,16 @@ mod tests {
         f.git(&["checkout", "--quiet", "card"]);
         f.git(&["merge", "--quiet", "--no-edit", "main"]);
         let u = f.untested();
-        assert!(matches!(u.start, Start::Base(_)), "{:?}", u.start);
-        assert_eq!(u.files, ["b.rs"]);
+        assert!(matches!(u.start, Start::Marker(_)), "{:?}", u.start);
+        assert!(u.files.is_empty(), "{:?}", u.files);
+        // A commit of the branch after the merge is its work again; main's
+        // files still are not.
+        f.commit("c.rs", "two");
+        let u = f.untested();
+        assert!(matches!(u.start, Start::Marker(_)), "{:?}", u.start);
+        assert_eq!(u.files, ["c.rs"]);
         assert_eq!(f.repo.commits_since(&old), None);
-        assert_eq!(f.repo.commits_since("main"), Some(2));
+        assert_eq!(f.repo.commits_since("main"), Some(3));
     }
 
     #[test]
