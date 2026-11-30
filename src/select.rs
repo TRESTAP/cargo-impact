@@ -54,6 +54,9 @@ pub struct Inputs<'a> {
     /// declarations: the other files of its package that name one of those
     /// types. `None` when a change is elsewhere, or unknown.
     pub type_users: &'a dyn Fn(&str) -> Option<Vec<String>>,
+    /// The names of the test functions in the file at this path; `None`
+    /// when they cannot be read from its text (tests made by a macro).
+    pub test_names: &'a dyn Fn(&str) -> Option<Vec<String>>,
 }
 
 pub fn select(inp: &Inputs<'_>) -> Selection {
@@ -467,12 +470,81 @@ impl Selector<'_> {
             let reason = format!(
                 "{g} changed since the coverage map was built (it may hold tests the map does not know), and {f} changed"
             );
+            if self.only_new_tests(map, q, g) {
+                continue;
+            }
             if is_test_file(q, g) {
                 self.test_file(q, g, &reason);
             } else {
                 self.unit_tests(q, g, &reason);
             }
         }
+    }
+
+    /// For test code `g` changed since the map was built: selects its tests
+    /// that the map does not know, when the tests can be named and the map
+    /// has every target holding the file. The tests the map knows are
+    /// selected by what they ran, like any other. False when it cannot.
+    fn only_new_tests(&mut self, map: &Map, q: &Package, g: &str) -> bool {
+        let Some(names) = (self.inp.test_names)(g) else {
+            return false;
+        };
+        let in_tests = is_test_file(q, g);
+        let mut holders: Vec<(Kind, String, Option<String>)> = q
+            .targets
+            .iter()
+            .filter(|t| {
+                if in_tests {
+                    t.kind == Kind::Test
+                        && (t.src == g || (t.dir() != q.tests_dir() && under(g, t.dir())))
+                } else {
+                    t.kind != Kind::Test && (t.src == g || under(g, t.dir()))
+                }
+            })
+            .map(|t| {
+                // The target's own root file is no module of it.
+                let module = module_path(t.dir(), g).filter(|_| t.src != g);
+                (t.kind, t.name.clone(), module)
+            })
+            .collect();
+        // A module under src/ belongs to the library when there is one.
+        if holders.iter().any(|h| h.0 == Kind::Lib) {
+            holders.retain(|h| h.0 == Kind::Lib);
+        }
+        if holders.is_empty()
+            || holders
+                .iter()
+                .any(|(k, n, _)| !map.has_target(&q.name, *k, n))
+        {
+            return false;
+        }
+        for (kind, target, module) in holders {
+            let prefix = format!("{}::", Map::target_id(&q.name, kind, &target));
+            let inside = module.map(|m| format!("{m}::"));
+            for n in &names {
+                let tail = format!("::{n}");
+                let known = map
+                    .tests
+                    .iter()
+                    .filter_map(|x| x.strip_prefix(&prefix))
+                    .any(|r| {
+                        inside.as_ref().is_none_or(|m| r.starts_with(m.as_str()))
+                            && (r == n || r.ends_with(&tail))
+                    });
+                if !known {
+                    self.add_filter(
+                        &q.name,
+                        kind,
+                        &target,
+                        n,
+                        &format!(
+                            "{n} in {g} is not in the coverage map (added since it was built)"
+                        ),
+                    );
+                }
+            }
+        }
+        true
     }
 
     /// The unit tests inside source file `f`.
@@ -700,6 +772,7 @@ mod tests {
             changes,
             since_map: &SINCE.with(|s| s.borrow().clone()),
             type_users: &|_| USERS.with(|u| u.borrow().clone()),
+            test_names: &|_| NAMES.with(|u| u.borrow().clone()),
         })
     }
 
@@ -1183,6 +1256,42 @@ mod tests {
             keys(&s)
         );
         SINCE.with(|s| s.borrow_mut().clear());
+    }
+
+    thread_local! {
+        static NAMES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn of_test_code_changed_since_the_map_only_the_tests_it_does_not_know_run() {
+        let m = map();
+        SINCE.with(|s| *s.borrow_mut() = vec!["crates/api/tests/grants.rs".to_owned()]);
+        NAMES.with(|n| {
+            *n.borrow_mut() = Some(vec!["grant_is_listed".into(), "grant_is_new".into()])
+        });
+        let change = Change {
+            start: 12,
+            count: 1,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+            new_count: 1,
+            doc: false,
+        };
+        // Line 12 of rest.rs: only cli's flow test ran it.
+        let s = run_with(
+            &["crates/api/src/rest.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+            &|_| Some(vec![change.clone()]),
+        );
+        assert_eq!(
+            keys(&s),
+            ["api/test/grants=grant_is_new", "cli/test/flow=flow_apply"]
+        );
+        SINCE.with(|s| s.borrow_mut().clear());
+        NAMES.with(|n| *n.borrow_mut() = None);
     }
 
     #[test]

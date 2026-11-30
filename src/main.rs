@@ -252,15 +252,22 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         |f: &str| std::fs::read_to_string(root.join(f)).is_ok_and(|t| has_test_attribute(&t));
     // What changed in a file since the map's commit, in that commit's lines.
     let changes = |f: &str| {
-        map.as_ref()
-            .and_then(|m| ctx.repo.changes_since(&m.commit, f))
+        // Only what the branch did itself: places that came with merged
+        // commits were tested where they were made.
+        map.as_ref().and_then(|m| {
+            ctx.repo
+                .own_changes_since(&m.commit, ctx.untested.start.commit(), f)
+        })
     };
     let since_map = map
         .as_ref()
         .map(|m| ctx.repo.changed_since(&m.commit))
         .unwrap_or_default();
     let type_users = |f: &str| {
-        let names = ctx.repo.changed_types_since(&map.as_ref()?.commit, f)?;
+        map.as_ref()?;
+        let names = ctx
+            .repo
+            .changed_types_since(ctx.untested.start.commit(), f)?;
         let pkg = ws.owner(f)?;
         Some(git::files_naming(root, &pkg.dir, f, &names))
     };
@@ -274,6 +281,11 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         changes: &changes,
         since_map: &since_map,
         type_users: &type_users,
+        test_names: &|f| {
+            std::fs::read_to_string(root.join(f))
+                .ok()
+                .and_then(|t| test_names(&t))
+        },
     });
     if !selection.errors.is_empty() {
         return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
@@ -288,6 +300,46 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
 }
 
 /// Whether Rust source text declares a test.
+/// The names of the test functions in Rust source `text`; `None` when a
+/// macro makes tests, or a test attribute is not followed by a function.
+fn test_names(text: &str) -> Option<Vec<String>> {
+    let made = [
+        "proptest!",
+        "#[quickcheck",
+        "#[rstest",
+        "#[test_case",
+        "macro_rules!",
+    ];
+    if made.iter().any(|m| text.contains(m)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pending = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("#[")
+            && ["#[test]", "::test]", "::test("]
+                .iter()
+                .any(|m| t.contains(m))
+        {
+            pending = true;
+        } else if pending && !(t.is_empty() || t.starts_with("#[") || t.starts_with("//")) {
+            pending = false;
+            let name: String = t
+                .split("fn ")
+                .nth(1)?
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() {
+                return None;
+            }
+            out.push(name);
+        }
+    }
+    Some(out)
+}
+
 fn has_test_attribute(text: &str) -> bool {
     [
         "#[test]",
@@ -506,6 +558,7 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                     changes: &hunks,
                     since_map: &changed,
                     type_users: &|_| None,
+                    test_names: &|_| None,
                 });
                 if !selection.errors.is_empty() {
                     return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));

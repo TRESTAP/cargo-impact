@@ -223,6 +223,42 @@ impl Repo {
     /// in the line numbers `file` has at `commit`. `None` when git cannot
     /// say.
     pub fn changes_since(&self, commit: &str, file: &str) -> Option<Vec<Change>> {
+        Some(
+            self.hunks_since(commit, file)?
+                .into_iter()
+                .map(|h| h.change)
+                .collect(),
+        )
+    }
+
+    /// Of the changed places of `file` between `commit` and the working
+    /// tree, those that the changes since `start` touch: what a branch did
+    /// itself since `start`, in the line numbers of `commit`. The other
+    /// places came with commits that `start` already has.
+    pub fn own_changes_since(&self, commit: &str, start: &str, file: &str) -> Option<Vec<Change>> {
+        let all = self.hunks_since(commit, file)?;
+        if commit == start {
+            return Some(all.into_iter().map(|h| h.change).collect());
+        }
+        // Where a change sits in the working tree's text; lines removed sit
+        // between two lines.
+        let span = |h: &Hunk| match h.change.new_count {
+            0 => (h.new_start, h.new_start + 1),
+            n => (h.new_start, h.new_start + n - 1),
+        };
+        let own: Vec<(u32, u32)> = self.hunks_since(start, file)?.iter().map(span).collect();
+        Some(
+            all.into_iter()
+                .filter(|h| {
+                    let (a, b) = span(h);
+                    own.iter().any(|(c, d)| a <= *d && *c <= b)
+                })
+                .map(|h| h.change)
+                .collect(),
+        )
+    }
+
+    fn hunks_since(&self, commit: &str, file: &str) -> Option<Vec<Hunk>> {
         let diff = self
             .git(&[
                 "diff",
@@ -244,14 +280,17 @@ impl Repo {
                 .is_err()
             && let Ok(text) = std::fs::read_to_string(self.root.join(file))
         {
-            return Some(vec![Change {
-                start: 0,
-                count: 0,
-                trivial: false,
-                declares: false,
-                new_fn: false,
-                new_count: u32::try_from(text.lines().count()).unwrap_or(u32::MAX),
-                doc: false,
+            return Some(vec![Hunk {
+                change: Change {
+                    start: 0,
+                    count: 0,
+                    trivial: false,
+                    declares: false,
+                    new_fn: false,
+                    new_count: u32::try_from(text.lines().count()).unwrap_or(u32::MAX),
+                    doc: false,
+                },
+                new_start: 1,
             }]);
         }
         // An import spread over several lines: a changed line inside it is
@@ -274,7 +313,7 @@ impl Repo {
                 }
             }
         }
-        Some(found.into_iter().map(|h| h.change).collect())
+        Some(found)
     }
 
     /// The names of the types whose declarations hold every line of `file`
@@ -887,6 +926,35 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert!(c[0].trivial, "{:?}", c[0]);
         assert!(!c[1].trivial && (c[1].start, c[1].count) == (7, 1));
+    }
+
+    #[test]
+    fn own_changes_leave_out_what_the_start_already_has() {
+        let f = Fixture::new("own");
+        f.commit(
+            "a.rs",
+            "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n",
+        );
+        let map = f.untested().head;
+        // Merged from elsewhere after the map: line 2 and a new line.
+        f.commit(
+            "a.rs",
+            "fn a() {\n    1;\n    more();\n}\n\nfn b() {\n    two();\n}\n",
+        );
+        let start = f.untested().head;
+        // The branch's own change: `two()`, line 6 of the map's text.
+        f.write(
+            "a.rs",
+            "fn a() {\n    1;\n    more();\n}\n\nfn b() {\n    2;\n}\n",
+        );
+        assert_eq!(f.repo.changes_since(&map, "a.rs").unwrap().len(), 2);
+        let own = f.repo.own_changes_since(&map, &start, "a.rs").unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!((own[0].start, own[0].count), (6, 1));
+        assert_eq!(
+            f.repo.own_changes_since(&map, &map, "a.rs").unwrap().len(),
+            2
+        );
     }
 
     #[test]
