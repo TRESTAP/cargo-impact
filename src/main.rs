@@ -30,6 +30,10 @@ Commands:
   map build [-p PACKAGE]... [--jobs N]
            build the coverage map at HEAD (every test once, instrumented;
            with -p only those packages, the rest stays unknown)
+  map update [--jobs N]
+           bring the map to HEAD: only the tests that the changes since its
+           commit can affect run again; new tests are added, deleted ones
+           removed
   map stats
            the files that most tests execute
 
@@ -444,6 +448,90 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                 );
                 Ok(ExitCode::SUCCESS)
             }
+            Some("update") => {
+                let ctx = Context::load(opts)?;
+                if ctx.dirty() {
+                    return Err(
+                        "the map is brought to a commit: commit or stash the changes first".into(),
+                    );
+                }
+                let root = &ctx.repo.root;
+                let head = &ctx.untested.head;
+                let path = root.join(&ctx.cfg.map.path);
+                let old = map::Map::load(&path)?.ok_or_else(|| {
+                    format!("no map at {}: run `map build` first", ctx.cfg.map.path)
+                })?;
+                if old.commit == *head {
+                    println!("{}: already at {}", ctx.cfg.map.path, short(head));
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if ctx.repo.commits_since(&old.commit).is_none() {
+                    return Err(format!(
+                        "the map was built at {}, which is not an ancestor of HEAD: run `map build`",
+                        short(&old.commit)
+                    ));
+                }
+                let ws = workspace::Workspace::load(root)?;
+                let changed = ctx.repo.changed_since(&old.commit);
+                let changes: std::collections::BTreeMap<String, Vec<map::Change>> = changed
+                    .iter()
+                    .filter_map(|f| Some((f.clone(), ctx.repo.changes_since(&old.commit, f)?)))
+                    .collect();
+                // The tests the changes can affect: what a check would run
+                // for them, without the tests that always run.
+                let mut cfg = ctx.cfg.clone();
+                cfg.always.clear();
+                let has_tests = |f: &str| {
+                    std::fs::read_to_string(root.join(f)).is_ok_and(|t| has_test_attribute(&t))
+                };
+                let hunks = |f: &str| changes.get(f).cloned();
+                let selection = select::select(&select::Inputs {
+                    ws: &ws,
+                    cfg: &cfg,
+                    changed: &changed,
+                    graph: None,
+                    map: Some(&old),
+                    has_tests: &has_tests,
+                    changes: &hunks,
+                    since_map: &changed,
+                });
+                if !selection.errors.is_empty() {
+                    return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
+                }
+                let jobs = opts.jobs.unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map_or(2, |n| n.get() / 2)
+                        .max(1)
+                });
+                let done = mapbuild::update(
+                    root,
+                    &ws,
+                    &ctx.cfg,
+                    head,
+                    &mapbuild::Since {
+                        old: &old,
+                        changes: &changes,
+                        selection: &selection,
+                    },
+                    &mapbuild::Options {
+                        packages: opts.packages.clone(),
+                        jobs,
+                    },
+                )?;
+                println!(
+                    "{}: from {} to {}: {} changed file(s), {} test(s) of {} target(s) mapped again, {} removed; now {} test(s) of {} target(s)",
+                    ctx.cfg.map.path,
+                    short(&old.commit),
+                    short(head),
+                    changed.len(),
+                    done.rerun,
+                    done.targets,
+                    done.removed,
+                    done.map.tests.len(),
+                    done.map.targets.len()
+                );
+                Ok(ExitCode::SUCCESS)
+            }
             Some("stats") => {
                 let ctx = Context::load(opts)?;
                 let path = ctx.repo.root.join(&ctx.cfg.map.path);
@@ -461,7 +549,7 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            _ => Err(format!("map needs `build` or `stats`\n\n{USAGE}")),
+            _ => Err(format!("map needs `build`, `update` or `stats`\n\n{USAGE}")),
         },
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }

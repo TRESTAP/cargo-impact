@@ -345,15 +345,19 @@ impl Ctx<'_> {
         pkg: &Package,
         t: &Target,
         exec: &mut BTreeMap<String, BTreeSet<u32>>,
+        only: Option<&[String]>,
     ) -> Result<Vec<TestRun>, String> {
         let (exe, others) = self.compile(pkg, t)?;
         let cwd = self.root.join(&pkg.dir);
-        let names = parse_list(&output(
+        let mut names = parse_list(&output(
             Command::new(&exe)
                 .args(["--list", "--format", "terse"])
                 .current_dir(&cwd)
                 .env("LLVM_PROFILE_FILE", self.discard()),
         )?);
+        if let Some(filters) = only {
+            names.retain(|n| matches(n, filters));
+        }
         let next = AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Ran>>> = Mutex::new(vec![None; names.len()]);
         std::thread::scope(|s| {
@@ -474,7 +478,7 @@ pub fn build(
         }
         eprintln!("\n==> [{}/{}] mapping {id}", i + 1, todo.len());
         let at = Instant::now();
-        let tests = ctx.target(pkg, t, &mut exec)?;
+        let tests = ctx.target(pkg, t, &mut exec, None)?;
         eprintln!(
             "impact: {id}: {} test(s) in {:.0?} (total {:.0?})",
             tests.len(),
@@ -500,6 +504,231 @@ pub fn build(
     std::fs::write(&map_path, bytes).map_err(|e| format!("{}: {e}", map_path.display()))?;
     let _ = std::fs::remove_file(&partial_path);
     Ok(map)
+}
+
+/// Whether a test name matches one of the filters, as `cargo test` matches:
+/// by substring.
+fn matches(name: &str, filters: &[String]) -> bool {
+    filters.iter().any(|f| name.contains(f.as_str()))
+}
+
+/// A map taken apart again: its tests by target, and the executable lines.
+fn disassemble(
+    map: &Map,
+) -> (
+    BTreeMap<String, Vec<TestRun>>,
+    BTreeMap<String, BTreeSet<u32>>,
+) {
+    let mut runs: Vec<Option<(String, TestRun)>> = map
+        .tests
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let t = map::TestId::parse(id)?;
+            let target = Map::target_id(t.package, t.kind, t.target);
+            let run = TestRun {
+                name: t.test.to_owned(),
+                passed: !map.failed.contains(&(i as u32)),
+                files: Vec::new(),
+            };
+            Some((target, run))
+        })
+        .collect();
+    let mut exec = BTreeMap::new();
+    for (file, cov) in &map.files {
+        exec.insert(file.clone(), map::lines(&cov.exec).collect());
+        for (index, hit) in &cov.tests {
+            if let Some(Some((_, run))) = runs.get_mut(*index as usize) {
+                run.files.push((file.clone(), hit.clone()));
+            }
+        }
+    }
+    let mut done: BTreeMap<String, Vec<TestRun>> = map
+        .targets
+        .iter()
+        .map(|t| (t.clone(), Vec::new()))
+        .collect();
+    for (target, run) in runs.into_iter().flatten() {
+        done.entry(target).or_default().push(run);
+    }
+    (done, exec)
+}
+
+/// What an update starts from.
+#[derive(Clone, Copy)]
+pub struct Since<'a> {
+    pub old: &'a Map,
+    pub changes: &'a BTreeMap<String, Vec<map::Change>>,
+    pub selection: &'a crate::select::Selection,
+}
+
+/// What `update` did.
+pub struct Updated {
+    pub map: Map,
+    /// Test targets compiled and listed again.
+    pub targets: usize,
+    /// Tests run again or for the first time.
+    pub rerun: usize,
+    /// Tests that are in the map no longer.
+    pub removed: usize,
+}
+
+/// The part of an update that needs no build: line numbers of `done` and
+/// `exec` moved from the old text of each changed file to its new text, and
+/// targets that are gone dropped.
+fn carry_over(
+    done: &mut BTreeMap<String, Vec<TestRun>>,
+    exec: &mut BTreeMap<String, BTreeSet<u32>>,
+    changes: &BTreeMap<String, Vec<map::Change>>,
+    exists: &dyn Fn(&str) -> bool,
+) {
+    done.retain(|id, _| exists(id));
+    for run in done.values_mut().flatten() {
+        for (file, hit) in &mut run.files {
+            if let Some(c) = changes.get(file) {
+                *hit = map::translate(hit, c);
+            }
+        }
+        run.files.retain(|(_, hit)| !hit.is_empty());
+    }
+    for (file, c) in changes {
+        if let Some(lines) = exec.get_mut(file) {
+            let moved = map::translate(&map::ranges(lines), c);
+            *lines = map::lines(&moved).collect();
+        }
+    }
+    exec.retain(|_, lines| !lines.is_empty());
+}
+
+/// Puts the fresh runs of one target in the place of the old ones: with
+/// `only`, of the tests whose names match; otherwise of all. A test that
+/// matched and did not run again is gone from the target. Returns how many
+/// were removed without a replacement.
+fn replace(list: &mut Vec<TestRun>, fresh: Vec<TestRun>, only: Option<&[String]>) -> usize {
+    let replaced = |t: &TestRun| only.is_none_or(|f| matches(&t.name, f));
+    let removed = list
+        .iter()
+        .filter(|t| replaced(t) && !fresh.iter().any(|f| f.name == t.name))
+        .count();
+    list.retain(|t| !replaced(t));
+    list.extend(fresh);
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    removed
+}
+
+/// Brings the map at `[map] path` from its commit to `head`: the tests the
+/// changes since then can affect (the same selection a check makes, with the
+/// old map) run again, tests of changed test code are listed again so new
+/// ones are added and deleted ones removed, and every other test keeps its
+/// record with the line numbers moved to the new text.
+///
+/// `from.changes` are the hunks of the files that differ between the map's
+/// commit and `head`, `from.selection` what `select` picks for those files
+/// with the old map and nothing forced.
+pub fn update(
+    root: &Path,
+    ws: &Workspace,
+    cfg: &Config,
+    head: &str,
+    from: &Since<'_>,
+    opts: &Options,
+) -> Result<Updated, String> {
+    let Since {
+        old,
+        changes,
+        selection,
+    } = *from;
+    let root = &root.canonicalize().map_err(|e| e.to_string())?;
+    let map_path = root.join(&cfg.map.path);
+    let target_dir = root.join(&cfg.map.target_dir);
+    let ctx = Ctx {
+        root,
+        cfg,
+        tools: tools(root)?,
+        work: target_dir.join("impact-work"),
+        target_dir,
+        jobs: opts.jobs,
+    };
+    let (mut done, mut exec) = disassemble(old);
+    let exists = |id: &str| {
+        ws.packages.iter().any(|p| {
+            p.targets
+                .iter()
+                .any(|t| Map::target_id(&p.name, t.kind, &t.name) == id)
+        })
+    };
+    let before: usize = done.values().map(Vec::len).sum();
+    carry_over(&mut done, &mut exec, changes, &exists);
+    let after_carry: usize = done.values().map(Vec::len).sum();
+
+    // The map keeps its scope: the packages it has targets of, and those
+    // asked for.
+    let covered: BTreeSet<&str> = old
+        .targets
+        .iter()
+        .filter_map(|t| t.split('/').next())
+        .chain(opts.packages.iter().map(String::as_str))
+        .collect();
+    let todo: Vec<_> = selection
+        .targets
+        .iter()
+        .filter(|((pkg, _, _), _)| covered.contains(pkg.as_str()))
+        .collect();
+    let started = Instant::now();
+    let (mut rerun, mut removed) = (0, before - after_carry);
+    for (i, ((pkg_name, kind, name), entry)) in todo.iter().enumerate() {
+        let Some(pkg) = ws.package(pkg_name) else {
+            continue;
+        };
+        let Some(t) = pkg
+            .targets
+            .iter()
+            .find(|t| t.kind == *kind && t.name == *name)
+        else {
+            continue;
+        };
+        let id = Map::target_id(pkg_name, *kind, name);
+        let filters: Vec<String> = entry.filters.iter().cloned().collect();
+        let only = (!entry.all).then_some(filters.as_slice());
+        eprintln!(
+            "\n==> [{}/{}] mapping {id} ({})",
+            i + 1,
+            todo.len(),
+            if entry.all {
+                "all its tests".to_owned()
+            } else {
+                format!("{} filter(s)", filters.len())
+            }
+        );
+        let fresh = ctx.target(pkg, t, &mut exec, only)?;
+        rerun += fresh.len();
+        removed += replace(done.entry(id).or_default(), fresh, only);
+    }
+    eprintln!(
+        "impact: {} test(s) of {} target(s) mapped again in {:.0?}",
+        rerun,
+        todo.len(),
+        started.elapsed()
+    );
+
+    let wanted: BTreeSet<String> = done.keys().cloned().collect();
+    let partial = Partial {
+        version: VERSION,
+        commit: head.to_owned(),
+        done,
+        exec: BTreeMap::new(),
+    };
+    let map = assemble(head, &partial, &wanted, &exec);
+    let bytes = serde_json::to_vec(&map).map_err(|e| e.to_string())?;
+    let tmp = PathBuf::from(format!("{}.new", map_path.display()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &map_path).map_err(|e| format!("{}: {e}", map_path.display()))?;
+    Ok(Updated {
+        map,
+        targets: todo.len(),
+        rerun,
+        removed,
+    })
 }
 
 /// The map of the finished targets among `wanted`.
@@ -616,6 +845,106 @@ not json"#;
         assert_eq!(files[0].exec.iter().copied().collect::<Vec<_>>(), [3, 4, 5]);
         // Line 4 has two records (two instances of generic code): one ran.
         assert_eq!(files[0].hit.iter().copied().collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn an_update_carries_records_over_and_replaces_what_ran_again() {
+        let run = |name: &str, files: &[(&str, &[u32])]| TestRun {
+            name: name.into(),
+            passed: true,
+            files: files
+                .iter()
+                .map(|(f, r)| ((*f).to_owned(), r.to_vec()))
+                .collect(),
+        };
+        let partial = Partial {
+            version: VERSION,
+            commit: "c".into(),
+            done: [
+                (
+                    "a/test/t".to_owned(),
+                    vec![
+                        run("m::x", &[("a/src/lib.rs", &[1, 3])]),
+                        run("m::y", &[("a/src/lib.rs", &[7, 8])]),
+                        run("n::z", &[("a/src/gone.rs", &[1, 2])]),
+                    ],
+                ),
+                (
+                    "a/test/old".to_owned(),
+                    vec![run("w", &[("a/src/lib.rs", &[1, 1])])],
+                ),
+            ]
+            .into(),
+            exec: BTreeMap::new(),
+        };
+        let exec: BTreeMap<String, BTreeSet<u32>> = [
+            ("a/src/lib.rs".to_owned(), (1..=8).collect()),
+            ("a/src/gone.rs".to_owned(), [1, 2].into()),
+        ]
+        .into();
+        let map = assemble(
+            "c",
+            &partial,
+            &partial.done.keys().cloned().collect(),
+            &exec,
+        );
+
+        // Taken apart, it is what it was made from.
+        let (mut done, mut exec) = disassemble(&map);
+        assert_eq!(done["a/test/t"].len(), 3);
+        assert_eq!(
+            done["a/test/t"][1].files,
+            [("a/src/lib.rs".to_owned(), vec![7, 8])]
+        );
+
+        // Two lines inserted after line 4 of lib.rs; gone.rs deleted; the
+        // target `old` removed from the workspace.
+        let c = |start, count, new_count| map::Change {
+            start,
+            count,
+            new_count,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+        };
+        let changes: BTreeMap<String, Vec<map::Change>> = [
+            ("a/src/lib.rs".to_owned(), vec![c(4, 0, 2)]),
+            ("a/src/gone.rs".to_owned(), vec![c(1, 2, 0)]),
+        ]
+        .into();
+        carry_over(&mut done, &mut exec, &changes, &|id| id != "a/test/old");
+        assert!(!done.contains_key("a/test/old"));
+        assert_eq!(
+            done["a/test/t"][0].files,
+            [("a/src/lib.rs".to_owned(), vec![1, 3])]
+        );
+        assert_eq!(
+            done["a/test/t"][1].files,
+            [("a/src/lib.rs".to_owned(), vec![9, 10])]
+        );
+        assert!(
+            done["a/test/t"][2].files.is_empty(),
+            "the deleted file is gone from the record"
+        );
+        assert_eq!(map::ranges(&exec["a/src/lib.rs"]), [1, 4, 7, 10]);
+        assert!(!exec.contains_key("a/src/gone.rs"));
+
+        // Module `m` ran again: x changed, y was deleted, a new test v came.
+        let list = done.get_mut("a/test/t").unwrap();
+        let fresh = vec![
+            run("m::x", &[("a/src/lib.rs", &[5, 6])]),
+            run("m::v", &[("a/src/lib.rs", &[2, 2])]),
+        ];
+        let removed = replace(list, fresh, Some(&["m::".to_owned()]));
+        assert_eq!(removed, 1);
+        assert_eq!(
+            list.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["m::v", "m::x", "n::z"]
+        );
+        assert_eq!(list[1].files, [("a/src/lib.rs".to_owned(), vec![5, 6])]);
+        // A whole target: everything is replaced.
+        assert_eq!(replace(list, vec![run("only", &[])], None), 3);
+        assert_eq!(list.len(), 1);
     }
 
     #[test]

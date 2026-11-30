@@ -863,6 +863,7 @@ mod tests {
             trivial: false,
             declares: false,
             new_fn: false,
+            new_count: 0,
         };
         let f = "crates/api/src/rest.rs";
         // Lines 12-13: only the CLI test ran them.
@@ -912,6 +913,7 @@ mod tests {
             trivial: false,
             declares: false,
             new_fn: false,
+            new_count: 0,
         };
         // Line 2 of rest.rs: only the grants test ran it, but cli depends on api.
         let s = run_with(
@@ -952,6 +954,7 @@ mod tests {
             trivial: false,
             declares: false,
             new_fn: false,
+            new_count: 0,
         };
         // Since the map: a test was added to api's keys target and to cli's
         // flow target; a helper without tests and a document changed too.

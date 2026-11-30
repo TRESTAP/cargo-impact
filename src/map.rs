@@ -61,6 +61,8 @@ pub struct Change {
     /// The new lines begin a function. Inserted where no code is (between
     /// items), that is a new function, which only other changes can reach.
     pub new_fn: bool,
+    /// How many lines the change put in the place of the old ones.
+    pub new_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,35 @@ pub fn lines(ranges: &[u32]) -> impl Iterator<Item = u32> + '_ {
 /// Whether any line of `from..=to` is in the flat range list.
 pub fn overlaps(ranges: &[u32], from: u32, to: u32) -> bool {
     ranges.chunks_exact(2).any(|r| r[0] <= to && from <= r[1])
+}
+
+/// Lines of a file's old text as lines of its new text: lines after a change
+/// move by what the change added or removed, lines a change replaced or
+/// removed are dropped.
+pub fn translate(old: &[u32], changes: &[Change]) -> Vec<u32> {
+    let mut sorted: Vec<&Change> = changes.iter().collect();
+    sorted.sort_by_key(|c| (c.start, c.count));
+    let mut out = BTreeSet::new();
+    'line: for l in lines(old) {
+        let mut delta: i64 = 0;
+        for c in &sorted {
+            if c.start > l {
+                break;
+            }
+            if c.count == 0 {
+                // An insertion after line `start`: nothing for that line.
+                if c.start < l {
+                    delta += i64::from(c.new_count);
+                }
+            } else if c.start + c.count - 1 < l {
+                delta += i64::from(c.new_count) - i64::from(c.count);
+            } else {
+                continue 'line;
+            }
+        }
+        out.insert((i64::from(l) + delta) as u32);
+    }
+    ranges(&out)
 }
 
 /// The last line at or before `line`, and the first at or after it.
@@ -267,6 +298,7 @@ mod tests {
             trivial: false,
             declares: false,
             new_fn: false,
+            new_count: 0,
         }
     }
 
@@ -311,6 +343,26 @@ mod tests {
                 && !overlaps(&r, 6, 8)
                 && !overlaps(&r, 13, 99)
         );
+    }
+
+    #[test]
+    fn lines_move_with_the_changes_before_them_and_changed_lines_go() {
+        let c = |start, count, new_count| Change {
+            new_count,
+            ..change(start, count)
+        };
+        // Lines 1-10; two lines inserted after 3, lines 6-7 replaced by one.
+        let changes = [c(6, 2, 1), c(3, 0, 2)];
+        assert_eq!(translate(&[1, 10], &changes), [1, 3, 6, 7, 9, 11]);
+        // 1-3 stay, 4-5 move to 6-7, 6-7 are gone, 8-10 move to 9-11.
+        assert_eq!(translate(&[6, 7], &changes), [] as [u32; 0]);
+        assert_eq!(translate(&[4, 4, 8, 8], &changes), [6, 6, 9, 9]);
+        // A removal, and an insertion at the top of the file.
+        assert_eq!(translate(&[1, 5], &[c(2, 2, 0)]), [1, 3]);
+        assert_eq!(translate(&[1, 2], &[c(0, 0, 3)]), [4, 5]);
+        assert_eq!(translate(&[1, 2], &[]), [1, 2]);
+        // An insertion after a line and a replacement of that same line.
+        assert_eq!(translate(&[5, 6], &[c(5, 0, 2), c(5, 1, 1)]), [8, 8]);
     }
 
     #[test]

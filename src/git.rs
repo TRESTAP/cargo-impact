@@ -236,6 +236,13 @@ pub fn parse_hunks(diff: &str) -> Vec<Change> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("@@ -") {
             let old = rest.split(' ').next().unwrap_or("");
+            let new_count = rest
+                .split(' ')
+                .nth(1)
+                .and_then(|n| n.strip_prefix('+'))
+                .map_or(0, |n| {
+                    n.split_once(',').map_or(1, |(_, c)| c.parse().unwrap_or(1))
+                });
             let (start, count) = match old.split_once(',') {
                 Some((a, b)) => (a.parse().unwrap_or(0), b.parse().unwrap_or(1)),
                 None => (old.parse().unwrap_or(0), 1),
@@ -246,6 +253,7 @@ pub fn parse_hunks(diff: &str) -> Vec<Change> {
                 trivial: true,
                 declares: false,
                 new_fn: false,
+                new_count,
             });
             first_added = true;
             continue;
@@ -499,6 +507,8 @@ mod tests {
                 (70, 3, false, false, false),
             ]
         );
+        let new_counts: Vec<u32> = h.iter().map(|c| c.new_count).collect();
+        assert_eq!(new_counts, [3, 1, 4, 1, 1, 0]);
         assert!(parse_hunks("").is_empty());
     }
 
