@@ -349,6 +349,48 @@ impl Repo {
         (!names.is_empty()).then_some(names)
     }
 
+    /// Where the Rust files under `dir` name one of `names` as a whole word
+    /// in the text they have at `commit`: each file other than `except`
+    /// with its lines (from 1), imports and comments left out.
+    pub fn lines_naming(
+        &self,
+        commit: &str,
+        dir: &str,
+        except: &str,
+        names: &[String],
+    ) -> Vec<(String, Vec<u32>)> {
+        let mut args = vec!["grep", "-n", "-w", "-F", "--no-color"];
+        for n in names {
+            args.extend(["-e", n.as_str()]);
+        }
+        let spec = if dir.is_empty() {
+            ":(glob)**/*.rs".to_owned()
+        } else {
+            format!(":(glob){dir}/**/*.rs")
+        };
+        args.extend([commit, "--", spec.as_str()]);
+        // git grep fails when nothing matches.
+        let out = self.git(&args).unwrap_or_default();
+        let mut found: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+        for line in out.lines() {
+            // <commit>:<path>:<line>:<text>
+            let mut parts = line.splitn(4, ':');
+            let (Some(_), Some(path), Some(n), Some(text)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let t = item(text);
+            if path == except || t.starts_with("use ") || t.starts_with("//") {
+                continue;
+            }
+            if let Ok(n) = n.parse() {
+                found.entry(path.to_owned()).or_default().push(n);
+            }
+        }
+        found.into_iter().collect()
+    }
+
     /// The files that differ between `commit` and the working tree; empty
     /// when git cannot say.
     pub fn changed_since(&self, commit: &str) -> Vec<String> {
@@ -438,47 +480,6 @@ pub fn type_names(text: &str, lines: &BTreeSet<u32>) -> Option<Vec<String>> {
         out.insert(item?.1.clone()?);
     }
     Some(out.into_iter().collect())
-}
-
-/// The Rust files under `dir` (of the repository at `root`), other than
-/// `except`, that hold one of `names` as a whole word.
-pub fn files_naming(root: &Path, dir: &str, except: &str, names: &[String]) -> Vec<String> {
-    fn word(text: &str, name: &str) -> bool {
-        let id = |c: char| c.is_alphanumeric() || c == '_';
-        text.match_indices(name).any(|(i, _)| {
-            !text[..i].chars().next_back().is_some_and(id)
-                && !text[i + name.len()..].chars().next().is_some_and(id)
-        })
-    }
-    let mut out = Vec::new();
-    let mut todo = vec![dir.to_owned()];
-    while let Some(d) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(root.join(&d)) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rel = if d.is_empty() {
-                name.clone()
-            } else {
-                format!("{d}/{name}")
-            };
-            let Ok(kind) = e.file_type() else { continue };
-            if kind.is_dir() {
-                if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                    todo.push(rel);
-                }
-            } else if name.ends_with(".rs")
-                && rel != except
-                && std::fs::read_to_string(e.path())
-                    .is_ok_and(|t| names.iter().any(|n| word(&t, n)))
-            {
-                out.push(rel);
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 /// The lines (from 1) of `text` that belong to an import or a module
@@ -954,6 +955,27 @@ mod tests {
         assert_eq!(
             f.repo.own_changes_since(&map, &map, "a.rs").unwrap().len(),
             2
+        );
+    }
+
+    #[test]
+    fn the_lines_naming_a_type_are_found_in_the_text_of_a_commit() {
+        let f = Fixture::new("naming");
+        f.commit("model.rs", "pub struct One {}\n");
+        f.commit(
+            "ops.rs",
+            "use crate::One;\n\n// One is here.\nfn a() -> One {\n    One {}\n}\nfn b() -> OneMore {}\n",
+        );
+        let at = f.untested().head;
+        let names = ["One".to_owned()];
+        assert_eq!(
+            f.repo.lines_naming(&at, "", "model.rs", &names),
+            [("ops.rs".to_owned(), vec![4, 5])]
+        );
+        assert!(
+            f.repo
+                .lines_naming(&at, "", "model.rs", &["Two".to_owned()])
+                .is_empty()
         );
     }
 

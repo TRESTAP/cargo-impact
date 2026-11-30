@@ -263,6 +263,19 @@ impl Map {
         Some(self.ids(f.tests.iter().map(|(i, _)| *i)))
     }
 
+    /// The tests that executed one of `lines` of `file`, or one of the three
+    /// lines after it (a signature ends where its body begins); `None` when
+    /// the map has no entry for the file.
+    pub fn tests_at(&self, file: &str, lines: &[u32]) -> Option<Vec<TestId<'_>>> {
+        let f = self.files.get(file)?;
+        let hit = f
+            .tests
+            .iter()
+            .filter(|(_, ran)| lines.iter().any(|l| overlaps(ran, *l, *l + 3)))
+            .map(|(i, _)| *i);
+        Some(self.ids(hit))
+    }
+
     /// The tests that `changes` of `file` can affect; without changes
     /// (unknown), or when lines cannot answer, every test that executed the
     /// file. `None` when the map has no entry for the file.

@@ -13,6 +13,9 @@ use crate::graph::Dependents;
 use crate::map::{Change, Map, TestId};
 use crate::workspace::{Kind, Package, Workspace, module_path, under};
 
+/// Files, each with lines of it.
+pub type Users = Vec<(String, Vec<u32>)>;
+
 /// Package, kind, target name.
 pub type Key = (String, Kind, String);
 
@@ -52,8 +55,9 @@ pub struct Inputs<'a> {
     pub since_map: &'a [String],
     /// For a file whose changes since the map's commit are all inside type
     /// declarations: the other files of its package that name one of those
-    /// types. `None` when a change is elsewhere, or unknown.
-    pub type_users: &'a dyn Fn(&str) -> Option<Vec<String>>,
+    /// types, each with the lines that do, in the map's line numbers.
+    /// `None` when a change is elsewhere, or unknown.
+    pub type_users: &'a dyn Fn(&str) -> Option<Users>,
     /// The names of the test functions in the file at this path; `None`
     /// when they cannot be read from its text (tests made by a macro).
     pub test_names: &'a dyn Fn(&str) -> Option<Vec<String>>,
@@ -341,26 +345,33 @@ impl Selector<'_> {
                 // tests of what depends on it stand in.
                 for (d, _) in g.dependents(f, depth) {
                     if let Some(tests) = map.tests_for(&d) {
+                        // Other packages' tests only when the configuration
+                        // asks for them, as for a file the map knows.
+                        let others = self.inp.cfg.map.other_packages;
+                        let tests: Vec<TestId<'_>> = tests
+                            .into_iter()
+                            .filter(|t| others || t.package == pkg.name)
+                            .collect();
                         self.add_tests(&tests, &format!("ran {d}, which depends on {f}"));
                         narrowed = true;
                     }
                 }
             }
             // Types only, and the graph knows no user (it resolves no type
-            // names): the tests that ran the files naming a changed type.
-            // A type no file names, or one only unexecuted files name, is
+            // names): the tests that ran the lines naming a changed type.
+            // A type no file names, or one only unexecuted lines name, is
             // run by no mapped test.
             if !narrowed && let Some(users) = (self.inp.type_users)(f) {
                 let others = self.inp.cfg.map.other_packages;
-                for d in &users {
-                    if let Some(tests) = map.tests_for(d) {
+                for (d, lines) in &users {
+                    if let Some(tests) = map.tests_at(d, lines) {
                         let tests: Vec<TestId<'_>> = tests
                             .into_iter()
                             .filter(|t| others || t.package == pkg.name)
                             .collect();
                         self.add_tests(
                             &tests,
-                            &format!("ran {d}, which names a type changed in {f}"),
+                            &format!("ran the lines of {d} that name a type changed in {f}"),
                         );
                     }
                 }
@@ -944,7 +955,7 @@ mod tests {
     }
 
     thread_local! {
-        static USERS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+        static USERS: std::cell::RefCell<Option<Users>> = const { std::cell::RefCell::new(None) };
     }
 
     #[test]
@@ -953,19 +964,14 @@ mod tests {
         let f = "crates/api/src/model.rs";
         USERS.with(|u| {
             *u.borrow_mut() = Some(vec![
-                "crates/api/src/rest.rs".into(),
-                "crates/api/src/unrun.rs".into(),
+                // Line 12 of rest.rs names the type: only cli's flow test ran it.
+                ("crates/api/src/rest.rs".into(), vec![12]),
+                ("crates/api/src/unrun.rs".into(), vec![1]),
             ])
         });
         let cfg = Config::default();
         let s = run(&[f], None, Some(&m), &cfg);
-        assert_eq!(
-            keys(&s),
-            [
-                "api/test/grants=grant_is_listed",
-                "cli/test/flow=flow_apply"
-            ]
-        );
+        assert_eq!(keys(&s), ["cli/test/flow=flow_apply"]);
         // No file names the type: no mapped test runs it.
         USERS.with(|u| *u.borrow_mut() = Some(Vec::new()));
         assert!(keys(&run(&[f], None, Some(&m), &cfg)).is_empty());

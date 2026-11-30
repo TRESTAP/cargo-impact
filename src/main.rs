@@ -269,7 +269,12 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
             .repo
             .changed_types_since(ctx.untested.start.commit(), f)?;
         let pkg = ws.owner(f)?;
-        Some(git::files_naming(root, &pkg.dir, f, &names))
+        // In the text of the map's commit, whose line numbers the map has:
+        // a use that is newer is a change of the file that uses it.
+        Some(
+            ctx.repo
+                .lines_naming(&map.as_ref()?.commit, &pkg.dir, f, &names),
+        )
     };
     let selection = select::select(&select::Inputs {
         ws: &ws,
