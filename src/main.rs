@@ -30,10 +30,11 @@ Commands:
   map build [-p PACKAGE]... [--jobs N]
            build the coverage map at HEAD (every test once, instrumented;
            with -p only those packages, the rest stays unknown)
-  map update [--jobs N]
+  map update [--workspace | -p PACKAGE...] [--jobs N]
            bring the map to HEAD: only the tests that the changes since its
            commit can affect run again; new tests are added, deleted ones
-           removed
+           removed. Targets the map does not have yet, of its packages and
+           of those named (--workspace: all), are mapped in full
   map stats
            the files that most tests execute
 
@@ -55,6 +56,8 @@ struct Opts {
     sub: Option<String>,
     packages: Vec<String>,
     jobs: Option<usize>,
+    /// map update: every package of the workspace belongs in the map.
+    workspace: bool,
     base: Option<String>,
     since: Option<String>,
     no_graph: bool,
@@ -84,6 +87,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-mark" => o.no_mark = true,
             "--keep-going" => o.keep_going = true,
             "--json" => o.json = true,
+            "--workspace" => o.workspace = true,
             "-p" | "--package" => o
                 .packages
                 .push(it.next().ok_or("-p needs a package")?.clone()),
@@ -461,10 +465,6 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                 let old = map::Map::load(&path)?.ok_or_else(|| {
                     format!("no map at {}: run `map build` first", ctx.cfg.map.path)
                 })?;
-                if old.commit == *head {
-                    println!("{}: already at {}", ctx.cfg.map.path, short(head));
-                    return Ok(ExitCode::SUCCESS);
-                }
                 if ctx.repo.commits_since(&old.commit).is_none() {
                     return Err(format!(
                         "the map was built at {}, which is not an ancestor of HEAD: run `map build`",
@@ -472,6 +472,11 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                     ));
                 }
                 let ws = workspace::Workspace::load(root)?;
+                let packages: Vec<String> = if opts.workspace {
+                    ws.packages.iter().map(|p| p.name.clone()).collect()
+                } else {
+                    opts.packages.clone()
+                };
                 let changed = ctx.repo.changed_since(&old.commit);
                 let changes: std::collections::BTreeMap<String, Vec<map::Change>> = changed
                     .iter()
@@ -513,10 +518,7 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                         changes: &changes,
                         selection: &selection,
                     },
-                    &mapbuild::Options {
-                        packages: opts.packages.clone(),
-                        jobs,
-                    },
+                    &mapbuild::Options { packages, jobs },
                 )?;
                 println!(
                     "{}: from {} to {}: {} changed file(s), {} test(s) of {} target(s) mapped again, {} removed; now {} test(s) of {} target(s)",

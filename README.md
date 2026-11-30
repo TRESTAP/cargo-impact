@@ -9,7 +9,7 @@ cargo impact list     # the tests that would run, and the reason for each
 cargo impact run      # run them; when they pass, record HEAD as tested
 
 cargo impact map build [-p PACKAGE]... [--jobs N]   # build the coverage map
-cargo impact map update [--jobs N]                  # bring the map to HEAD
+cargo impact map update [--workspace] [--jobs N]    # bring the map to HEAD
 cargo impact map stats                              # files most tests execute
 ```
 
@@ -103,8 +103,11 @@ HEAD without running everything again:
   added and deleted tests leave the map;
 - every other test keeps its record, with its line numbers moved through the
   diff to the new text of each changed file;
-- targets that left the workspace are dropped; the map keeps the packages it
-  had.
+- targets that left the workspace are dropped;
+- a test target the map does not have yet, in its packages and in those
+  named with `-p` (`--workspace`: all of them), is mapped in full and added,
+  so a first map of a few packages grows to the whole workspace and new
+  crates join by themselves. The map is saved after each such target.
 
 An update trusts the selection: a test it wrongly leaves out keeps its old
 record. Build the map from nothing now and then.

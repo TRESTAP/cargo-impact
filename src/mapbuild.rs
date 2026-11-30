@@ -669,63 +669,127 @@ pub fn update(
         .filter_map(|t| t.split('/').next())
         .chain(opts.packages.iter().map(String::as_str))
         .collect();
-    let todo: Vec<_> = selection
-        .targets
-        .iter()
-        .filter(|((pkg, _, _), _)| covered.contains(pkg.as_str()))
-        .collect();
-    let started = Instant::now();
-    let (mut rerun, mut removed) = (0, before - after_carry);
-    for (i, ((pkg_name, kind, name), entry)) in todo.iter().enumerate() {
+    // First the tests the changes can affect; then, in full, every target
+    // of a covered package that the map does not have yet (a new target, a
+    // package asked for with `-p` or `--workspace`).
+    struct Item<'a> {
+        pkg: &'a Package,
+        target: &'a Target,
+        only: Option<Vec<String>>,
+    }
+    let mut affected: Vec<Item<'_>> = Vec::new();
+    for ((pkg_name, kind, name), entry) in &selection.targets {
+        if !covered.contains(pkg_name.as_str()) {
+            continue;
+        }
         let Some(pkg) = ws.package(pkg_name) else {
             continue;
         };
-        let Some(t) = pkg
+        let Some(target) = pkg
             .targets
             .iter()
             .find(|t| t.kind == *kind && t.name == *name)
         else {
             continue;
         };
-        let id = Map::target_id(pkg_name, *kind, name);
-        let filters: Vec<String> = entry.filters.iter().cloned().collect();
-        let only = (!entry.all).then_some(filters.as_slice());
-        eprintln!(
-            "\n==> [{}/{}] mapping {id} ({})",
-            i + 1,
-            todo.len(),
-            if entry.all {
-                "all its tests".to_owned()
-            } else {
-                format!("{} filter(s)", filters.len())
+        let only = (!entry.all).then(|| entry.filters.iter().cloned().collect());
+        affected.push(Item { pkg, target, only });
+    }
+    let mut missing: Vec<Item<'_>> = Vec::new();
+    for pkg in ws
+        .packages
+        .iter()
+        .filter(|p| covered.contains(p.name.as_str()))
+    {
+        for target in &pkg.targets {
+            let id = Map::target_id(&pkg.name, target.kind, &target.name);
+            let whole = affected
+                .iter()
+                .any(|i| i.only.is_none() && std::ptr::eq(i.target, target));
+            if !old.targets.contains(&id) && !whole {
+                missing.push(Item {
+                    pkg,
+                    target,
+                    only: None,
+                });
             }
+        }
+    }
+
+    let save = |done: &BTreeMap<String, Vec<TestRun>>,
+                exec: &BTreeMap<String, BTreeSet<u32>>|
+     -> Result<Map, String> {
+        let wanted: BTreeSet<String> = done.keys().cloned().collect();
+        let partial = Partial {
+            version: VERSION,
+            commit: head.to_owned(),
+            done: done.clone(),
+            exec: BTreeMap::new(),
+        };
+        let map = assemble(head, &partial, &wanted, exec);
+        let bytes = serde_json::to_vec(&map).map_err(|e| e.to_string())?;
+        let tmp = PathBuf::from(format!("{}.new", map_path.display()));
+        std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &map_path).map_err(|e| format!("{}: {e}", map_path.display()))?;
+        Ok(map)
+    };
+
+    let started = Instant::now();
+    let total = affected.len() + missing.len();
+    let (mut rerun, mut removed) = (0, before - after_carry);
+    for (i, item) in affected.iter().enumerate() {
+        let id = Map::target_id(&item.pkg.name, item.target.kind, &item.target.name);
+        eprintln!(
+            "\n==> [{}/{total}] mapping {id} ({})",
+            i + 1,
+            item.only
+                .as_ref()
+                .map_or("all its tests".to_owned(), |f| format!(
+                    "{} filter(s)",
+                    f.len()
+                ))
         );
-        let fresh = ctx.target(pkg, t, &mut exec, only)?;
+        let fresh = ctx.target(item.pkg, item.target, &mut exec, item.only.as_deref())?;
         rerun += fresh.len();
-        removed += replace(done.entry(id).or_default(), fresh, only);
+        removed += replace(done.entry(id).or_default(), fresh, item.only.as_deref());
+    }
+    // From here the map is true for `head`: it is saved now and after every
+    // further target, so a run that stops loses only the target it was on.
+    let mut map = save(&done, &exec)?;
+    let mut skipped = 0;
+    for (i, item) in missing.iter().enumerate() {
+        let id = Map::target_id(&item.pkg.name, item.target.kind, &item.target.name);
+        eprintln!(
+            "\n==> [{}/{total}] mapping {id} (not in the map yet)",
+            affected.len() + i + 1
+        );
+        // A target that cannot be built or listed stays outside the map,
+        // where it runs whole with its package.
+        match ctx.target(item.pkg, item.target, &mut exec, None) {
+            Ok(fresh) => {
+                rerun += fresh.len();
+                done.insert(id, fresh);
+                map = save(&done, &exec)?;
+            }
+            Err(e) => {
+                skipped += 1;
+                eprintln!("impact: {id} is left out of the map: {e}");
+            }
+        }
     }
     eprintln!(
-        "impact: {} test(s) of {} target(s) mapped again in {:.0?}",
-        rerun,
-        todo.len(),
-        started.elapsed()
+        "impact: {rerun} test(s) of {} target(s) mapped in {:.0?}{}",
+        total - skipped,
+        started.elapsed(),
+        if skipped > 0 {
+            format!("; {skipped} target(s) left out")
+        } else {
+            String::new()
+        }
     );
-
-    let wanted: BTreeSet<String> = done.keys().cloned().collect();
-    let partial = Partial {
-        version: VERSION,
-        commit: head.to_owned(),
-        done,
-        exec: BTreeMap::new(),
-    };
-    let map = assemble(head, &partial, &wanted, &exec);
-    let bytes = serde_json::to_vec(&map).map_err(|e| e.to_string())?;
-    let tmp = PathBuf::from(format!("{}.new", map_path.display()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &map_path).map_err(|e| format!("{}: {e}", map_path.display()))?;
     Ok(Updated {
         map,
-        targets: todo.len(),
+        targets: total - skipped,
         rerun,
         removed,
     })

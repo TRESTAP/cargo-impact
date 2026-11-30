@@ -57,7 +57,7 @@ if [[ "$MODE" == update && ! -f .impact/map.json ]]; then
   MODE=build
 fi
 if [[ "$MODE" == update ]]; then
-  cargo impact map update --jobs "${IMPACT_MAP_JOBS:-8}"
+  cargo impact map update --workspace --jobs "${IMPACT_MAP_JOBS:-8}"
 else
   args=()
   for p in ${IMPACT_MAP_PACKAGES:-}; do args+=(-p "$p"); done
