@@ -259,6 +259,11 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         .as_ref()
         .map(|m| ctx.repo.changed_since(&m.commit))
         .unwrap_or_default();
+    let type_users = |f: &str| {
+        let names = ctx.repo.changed_types_since(&map.as_ref()?.commit, f)?;
+        let pkg = ws.owner(f)?;
+        Some(git::files_naming(root, &pkg.dir, f, &names))
+    };
     let selection = select::select(&select::Inputs {
         ws: &ws,
         cfg: &ctx.cfg,
@@ -268,6 +273,7 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         has_tests: &has_tests,
         changes: &changes,
         since_map: &since_map,
+        type_users: &type_users,
     });
     if !selection.errors.is_empty() {
         return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
@@ -499,6 +505,7 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                     has_tests: &has_tests,
                     changes: &hunks,
                     since_map: &changed,
+                    type_users: &|_| None,
                 });
                 if !selection.errors.is_empty() {
                     return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));

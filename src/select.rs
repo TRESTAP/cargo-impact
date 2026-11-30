@@ -50,6 +50,10 @@ pub struct Inputs<'a> {
     /// The files changed since the map's commit (empty without a map):
     /// test code among them may hold tests the map does not know.
     pub since_map: &'a [String],
+    /// For a file whose changes since the map's commit are all inside type
+    /// declarations: the other files of its package that name one of those
+    /// types. `None` when a change is elsewhere, or unknown.
+    pub type_users: &'a dyn Fn(&str) -> Option<Vec<String>>,
 }
 
 pub fn select(inp: &Inputs<'_>) -> Selection {
@@ -136,8 +140,10 @@ impl Selector<'_> {
             return;
         }
         let mut by_rule = false;
+        let mut only_rule = false;
         for rule in cfg.also.iter().filter(|r| glob::any(&r.paths, f)) {
             by_rule = true;
+            only_rule |= rule.only;
             for t in &rule.tests {
                 self.spec(t, &format!("{f} changed (rule in impact.toml)"), "also");
             }
@@ -188,6 +194,8 @@ impl Selector<'_> {
                         e.reasons.insert(reason);
                     }
                 }
+            } else if only_rule {
+                // The rule names every test that reads the file.
             } else if in_tests {
                 self.add_package_tests(pkg, &format!("{f} changed (test data)"));
             } else {
@@ -334,6 +342,26 @@ impl Selector<'_> {
                         narrowed = true;
                     }
                 }
+            }
+            // Types only, and the graph knows no user (it resolves no type
+            // names): the tests that ran the files naming a changed type.
+            // A type no file names, or one only unexecuted files name, is
+            // run by no mapped test.
+            if !narrowed && let Some(users) = (self.inp.type_users)(f) {
+                let others = self.inp.cfg.map.other_packages;
+                for d in &users {
+                    if let Some(tests) = map.tests_for(d) {
+                        let tests: Vec<TestId<'_>> = tests
+                            .into_iter()
+                            .filter(|t| others || t.package == pkg.name)
+                            .collect();
+                        self.add_tests(
+                            &tests,
+                            &format!("ran {d}, which names a type changed in {f}"),
+                        );
+                    }
+                }
+                narrowed = true;
             }
         }
         if let Some(map) = self.inp.map {
@@ -671,6 +699,7 @@ mod tests {
             has_tests: &has_tests,
             changes,
             since_map: &SINCE.with(|s| s.borrow().clone()),
+            type_users: &|_| USERS.with(|u| u.borrow().clone()),
         })
     }
 
@@ -841,6 +870,50 @@ mod tests {
         );
     }
 
+    thread_local! {
+        static USERS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_changed_type_runs_the_tests_of_the_files_that_name_it() {
+        let m = map();
+        let f = "crates/api/src/model.rs";
+        USERS.with(|u| {
+            *u.borrow_mut() = Some(vec![
+                "crates/api/src/rest.rs".into(),
+                "crates/api/src/unrun.rs".into(),
+            ])
+        });
+        let cfg = Config::default();
+        let s = run(&[f], None, Some(&m), &cfg);
+        assert_eq!(
+            keys(&s),
+            [
+                "api/test/grants=grant_is_listed",
+                "cli/test/flow=flow_apply"
+            ]
+        );
+        // No file names the type: no mapped test runs it.
+        USERS.with(|u| *u.borrow_mut() = Some(Vec::new()));
+        assert!(keys(&run(&[f], None, Some(&m), &cfg)).is_empty());
+        USERS.with(|u| *u.borrow_mut() = None);
+        assert_eq!(keys(&run(&[f], None, Some(&m), &cfg)).len(), 4);
+    }
+
+    #[test]
+    fn a_rule_marked_only_replaces_the_package_of_a_file_that_is_not_rust() {
+        let cfg = Config {
+            also: vec![crate::config::Also {
+                paths: vec!["crates/cli/sdk.pin".into()],
+                tests: vec!["api/test/keys::pinned".into()],
+                only: true,
+            }],
+            ..Config::default()
+        };
+        let s = run(&["crates/cli/sdk.pin"], None, None, &cfg);
+        assert_eq!(keys(&s), ["api/test/keys=pinned"]);
+    }
+
     #[test]
     fn a_file_the_map_does_not_know_uses_its_dependents_tests_or_its_package() {
         let m = map();
@@ -918,6 +991,7 @@ mod tests {
                     "crates/cli/migrations/**".into(),
                 ],
                 tests: vec!["api/test/keys".into()],
+                only: false,
             }],
             ..Config::default()
         };

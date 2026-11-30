@@ -65,6 +65,7 @@ commit and the working tree, in the map commit's line numbers.
 | adds lines inside code | those that executed the code just before or just after |
 | adds a function where no code is (between items) | none: only other changes can reach it |
 | declares something (`struct`, `enum`, `trait`, `impl`, `type`, `const`, `static`, `use`, `mod`, an attribute, a macro) | every test that executed the file |
+| is inside type declarations of a file no test executed (types only) | the tests that executed the files of the package naming a changed type |
 | touches lines that hold no code and is not a comment (a field, a variant) | every test that executed the file |
 
 A line that every test runs selects every test: adding a route to a router
@@ -140,6 +141,8 @@ workspace = ["Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain*"]
 # [[also]]
 # paths = ["crates/store/migrations/**", "docs/openapi.json"]
 # tests = ["api/test/rls", "api"]
+# only = false   # true: for a matching file that is not Rust source, these
+#                # tests are all it selects (its package does not run whole)
 
 [graph]
 enabled = true

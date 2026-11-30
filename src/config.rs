@@ -38,6 +38,10 @@ pub struct Widen {
 pub struct Also {
     pub paths: Vec<String>,
     pub tests: Vec<String>,
+    /// The tests are all that a matching file that is not Rust source
+    /// selects: its package does not run whole.
+    #[serde(default)]
+    pub only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

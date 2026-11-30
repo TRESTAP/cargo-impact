@@ -277,6 +277,39 @@ impl Repo {
         Some(found.into_iter().map(|h| h.change).collect())
     }
 
+    /// The names of the types whose declarations hold every line of `file`
+    /// changed between `commit` and the working tree (comments, blank lines
+    /// and imports aside). `None` when a changed line is anywhere else, when
+    /// nothing changed, or when git cannot say.
+    pub fn changed_types_since(&self, commit: &str, file: &str) -> Option<Vec<String>> {
+        let diff = self
+            .git(&[
+                "diff",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                commit,
+                "--",
+                file,
+            ])
+            .ok()?;
+        let text = std::fs::read_to_string(self.root.join(file)).ok()?;
+        let uses = import_lines(&text);
+        let mut lines = BTreeSet::new();
+        for h in hunks(&diff).iter().filter(|h| !h.change.trivial) {
+            if h.change.new_count == 0 {
+                // Lines were removed: the place they were in.
+                lines.insert(h.new_start.max(1));
+            }
+            lines.extend(
+                (h.new_start..h.new_start + h.change.new_count).filter(|l| !uses.contains(l)),
+            );
+        }
+        let names = type_names(&text, &lines)?;
+        (!names.is_empty()).then_some(names)
+    }
+
     /// The files that differ between `commit` and the working tree; empty
     /// when git cannot say.
     pub fn changed_since(&self, commit: &str) -> Vec<String> {
@@ -310,6 +343,103 @@ struct Hunk {
 #[cfg(test)]
 pub fn parse_hunks(diff: &str) -> Vec<Change> {
     hunks(diff).into_iter().map(|h| h.change).collect()
+}
+
+/// The types of Rust source `text` whose declarations hold the given lines
+/// (from 1). `None` when a line with code is in anything but a type
+/// declaration at the top level (a function, an impl, a macro...).
+pub fn type_names(text: &str, lines: &BTreeSet<u32>) -> Option<Vec<String>> {
+    // Where each top-level item begins, with its name when it is a type.
+    let mut items: Vec<(u32, Option<String>)> = Vec::new();
+    let all: Vec<&str> = text.lines().collect();
+    let lead = |l: &str| l.starts_with("#[") || l.starts_with("//");
+    for (i, l) in all.iter().enumerate() {
+        if l.is_empty()
+            || l.starts_with(|c: char| c.is_whitespace() || "})]".contains(c))
+            || lead(l)
+        {
+            continue;
+        }
+        let mut t = *l;
+        if let Some(r) = t.strip_prefix("pub") {
+            t = match r.strip_prefix('(') {
+                Some(p) => p.split_once(')').map_or("", |x| x.1),
+                None => r,
+            }
+            .trim_start();
+        }
+        let name = [
+            "struct ", "enum ", "union ", "type ", "trait ", "const ", "static ",
+        ]
+        .iter()
+        .find_map(|k| t.strip_prefix(k))
+        .map(|r| r.trim_start_matches("mut "))
+        .map(|r| {
+            r.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|n| !n.is_empty() && n != "fn" && n != "unsafe" && n != "async" && n != "extern");
+        items.push((i as u32 + 1, name));
+    }
+    let mut out = BTreeSet::new();
+    for &n in lines {
+        let Some(l) = all.get(n as usize - 1) else {
+            continue;
+        };
+        if l.trim().is_empty() {
+            continue;
+        }
+        // An attribute or a doc comment belongs to the item below it.
+        let item = if lead(l) {
+            items.iter().find(|(at, _)| *at >= n)
+        } else {
+            items.iter().rev().find(|(at, _)| *at <= n)
+        };
+        out.insert(item?.1.clone()?);
+    }
+    Some(out.into_iter().collect())
+}
+
+/// The Rust files under `dir` (of the repository at `root`), other than
+/// `except`, that hold one of `names` as a whole word.
+pub fn files_naming(root: &Path, dir: &str, except: &str, names: &[String]) -> Vec<String> {
+    fn word(text: &str, name: &str) -> bool {
+        let id = |c: char| c.is_alphanumeric() || c == '_';
+        text.match_indices(name).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(id)
+                && !text[i + name.len()..].chars().next().is_some_and(id)
+        })
+    }
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&d)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rel = if d.is_empty() {
+                name.clone()
+            } else {
+                format!("{d}/{name}")
+            };
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    todo.push(rel);
+                }
+            } else if name.ends_with(".rs")
+                && rel != except
+                && std::fs::read_to_string(e.path())
+                    .is_ok_and(|t| names.iter().any(|n| word(&t, n)))
+            {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The lines (from 1) of `text` that belong to an import or a module
@@ -657,6 +787,22 @@ mod tests {
         let new_counts: Vec<u32> = h.iter().map(|c| c.new_count).collect();
         assert_eq!(new_counts, [3, 1, 4, 1, 1, 0]);
         assert!(parse_hunks("").is_empty());
+    }
+
+    #[test]
+    fn changed_lines_name_the_types_they_are_declared_in() {
+        let text = "use a::b;\n\n/// Doc.\n#[derive(Debug)]\npub struct One {\n    pub a: u32,\n}\n\npub(crate) enum Two {\n    A,\n}\n\nimpl One {\n    fn f(&self) {}\n}\npub const fn g() {}\npub const LIMIT: u32 = 3;\n";
+        let at = |l: &[u32]| type_names(text, &l.iter().copied().collect());
+        assert_eq!(at(&[6]), Some(vec!["One".to_owned()]));
+        assert_eq!(
+            at(&[4, 7, 10]),
+            Some(vec!["One".to_owned(), "Two".to_owned()])
+        );
+        assert_eq!(at(&[17]), Some(vec!["LIMIT".to_owned()]));
+        assert_eq!(at(&[8]), Some(Vec::new()));
+        // In an impl, in a function: not a type declaration.
+        assert_eq!(at(&[6, 14]), None);
+        assert_eq!(at(&[16]), None);
     }
 
     #[test]
