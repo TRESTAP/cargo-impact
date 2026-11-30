@@ -167,12 +167,37 @@ impl Selector<'_> {
             return;
         };
         if glob::any(&cfg.widen.package, f) {
-            self.add_package(pkg, &format!("{f} changed (its whole package)"));
+            // Lines only added to a manifest (a new dependency, a new
+            // target) change nothing that existing code does.
+            let only_adds = f.ends_with("Cargo.toml")
+                && (self.inp.changes)(f)
+                    .is_some_and(|c| !c.is_empty() && c.iter().all(|h| h.count == 0));
+            if only_adds {
+                self.out
+                    .skipped
+                    .push((f.to_owned(), "only lines added to the manifest".into()));
+            } else {
+                self.add_package(pkg, &format!("{f} changed (its whole package)"));
+            }
             return;
         }
         let in_tests = is_test_file(pkg, f);
         if !f.ends_with(".rs") {
-            if in_tests {
+            if let Some((target, filter)) = snapshot_owner(pkg, f) {
+                let reason = format!("{f} changed (a snapshot of this test)");
+                match filter {
+                    Some(m) => self.add_filter(&pkg.name, Kind::Test, &target, &m, &reason),
+                    None => {
+                        let e = self
+                            .out
+                            .targets
+                            .entry((pkg.name.clone(), Kind::Test, target))
+                            .or_default();
+                        e.all = true;
+                        e.reasons.insert(reason);
+                    }
+                }
+            } else if in_tests {
                 self.add_package_tests(pkg, &format!("{f} changed (test data)"));
             } else {
                 self.add_package(
@@ -249,6 +274,13 @@ impl Selector<'_> {
                 let own = |t: &TestId<'_>| self.inp.cfg.map.other_packages || t.package == pkg.name;
                 let tests: Vec<TestId<'_>> = hit.tests.into_iter().filter(own).collect();
                 self.add_tests(&tests, &reason);
+                narrowed = true;
+            } else if changes
+                .as_deref()
+                .is_some_and(|c| c.len() == 1 && c[0].start == 0 && c[0].count == 0)
+            {
+                // A file that did not exist when the map was built: its
+                // code runs only through changed lines of other files.
                 narrowed = true;
             } else if let Some(g) = self.inp.graph {
                 // No test ran the file itself (types only, or new): the
@@ -453,6 +485,23 @@ impl Selector<'_> {
             None => self.add_all(pkg, t.kind, &t.name, reason),
         }
     }
+}
+
+/// The test target a snapshot file belongs to, and the filter of its module
+/// when the target has modules: `insta` names snapshots
+/// `<target>__<module>__...__<name>.snap` in a `snapshots` directory.
+fn snapshot_owner(pkg: &Package, f: &str) -> Option<(String, Option<String>)> {
+    let name = f.rsplit('/').next()?.strip_suffix(".snap")?;
+    if !f.contains("/snapshots/") {
+        return None;
+    }
+    let parts: Vec<&str> = name.split("__").collect();
+    let target = pkg
+        .targets
+        .iter()
+        .find(|t| t.kind == Kind::Test && t.name == parts[0])?;
+    let filter = (parts.len() > 2).then(|| format!("{}::", parts[1..parts.len() - 1].join("::")));
+    Some((target.name.clone(), filter))
 }
 
 /// Whether `f` belongs to the package's integration tests: under `tests/`,
@@ -1016,6 +1065,77 @@ mod tests {
         let s = run(&["crates/api/src/rest.rs"], None, Some(&m), &cfg);
         assert_eq!(keys(&s), ["api/test/grants=grant_is_listed"]);
         SINCE.with(|s| s.borrow_mut().clear());
+    }
+
+    #[test]
+    fn new_files_added_manifest_lines_and_snapshots_select_little() {
+        let m = map();
+        let cfg = Config::default();
+        let whole_file = Change {
+            start: 0,
+            count: 0,
+            new_count: 40,
+            trivial: false,
+            declares: true,
+            new_fn: false,
+        };
+        // A source file that is new since the map: nothing by itself.
+        let s = run_with(
+            &["crates/api/src/brand_new.rs"],
+            None,
+            Some(&m),
+            &cfg,
+            &|_| Some(vec![whole_file.clone()]),
+        );
+        assert!(keys(&s).is_empty(), "{:?}", keys(&s));
+        // Lines added to a manifest: nothing; a changed line: the package.
+        let added = Change {
+            start: 12,
+            count: 0,
+            new_count: 1,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+        };
+        let s = run_with(&["crates/api/Cargo.toml"], None, Some(&m), &cfg, &|_| {
+            Some(vec![added.clone()])
+        });
+        assert!(
+            keys(&s).is_empty() && s.skipped.len() == 1,
+            "{:?}",
+            keys(&s)
+        );
+        let edited = Change {
+            count: 1,
+            ..added.clone()
+        };
+        let s = run_with(&["crates/api/Cargo.toml"], None, Some(&m), &cfg, &|_| {
+            Some(vec![edited.clone()])
+        });
+        assert_eq!(keys(&s).len(), 4);
+        // A snapshot belongs to one test target, and to one module of a
+        // target that has modules.
+        let s = run(
+            &["crates/api/tests/snapshots/keys__rotation.snap"],
+            None,
+            Some(&m),
+            &cfg,
+        );
+        assert_eq!(keys(&s), ["api/test/keys=*"]);
+        let s = run(
+            &["crates/api/tests/it/snapshots/it__invitations__accept.snap"],
+            None,
+            Some(&m),
+            &cfg,
+        );
+        assert_eq!(keys(&s), ["api/test/it=invitations::"]);
+        let s = run(
+            &["crates/api/tests/snapshots/unknown__x.snap"],
+            None,
+            Some(&m),
+            &cfg,
+        );
+        assert_eq!(keys(&s).len(), 3, "every test target of the package");
     }
 
     #[test]

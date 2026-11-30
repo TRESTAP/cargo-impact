@@ -201,7 +201,28 @@ impl Repo {
                 file,
             ])
             .ok()?;
-        Some(parse_hunks(&diff))
+        let mut found = hunks(&diff);
+        // An import spread over several lines: a changed line inside it is
+        // not recognisable alone, so the statements are found in the file's
+        // old and new text.
+        if file.ends_with(".rs") && found.iter().any(|h| !h.change.trivial) {
+            let new_text = std::fs::read_to_string(self.root.join(file)).unwrap_or_default();
+            let old_text = self
+                .git(&["show", &format!("{commit}:{file}")])
+                .unwrap_or_default();
+            let (new_uses, old_uses) = (import_lines(&new_text), import_lines(&old_text));
+            for h in found.iter_mut().filter(|h| !h.change.trivial) {
+                let c = &h.change;
+                let old_in = (c.start..c.start + c.count).all(|l| old_uses.contains(&l));
+                let new_in =
+                    (h.new_start..h.new_start + c.new_count).all(|l| new_uses.contains(&l));
+                if old_in && new_in {
+                    h.change.trivial = true;
+                    h.change.declares = false;
+                }
+            }
+        }
+        Some(found.into_iter().map(|h| h.change).collect())
     }
 
     /// The files that differ between `commit` and the working tree; empty
@@ -227,9 +248,42 @@ impl Repo {
     }
 }
 
+/// A change with where its new lines begin in the new text.
+struct Hunk {
+    change: Change,
+    new_start: u32,
+}
+
 /// The hunks of a `git diff -U0` of one file.
+#[cfg(test)]
 pub fn parse_hunks(diff: &str) -> Vec<Change> {
-    let mut out: Vec<Change> = Vec::new();
+    hunks(diff).into_iter().map(|h| h.change).collect()
+}
+
+/// The lines (from 1) of `text` that belong to an import or a module
+/// declaration: `use ...;` over one or several lines, `mod name;`,
+/// `extern crate ...;`.
+pub fn import_lines(text: &str) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let mut inside = false;
+    for (i, line) in text.lines().enumerate() {
+        let t = item(line);
+        if !inside {
+            let starts = t.starts_with("use ")
+                || t.starts_with("extern crate ")
+                || (t.starts_with("mod ") && t.trim_end().ends_with(';'));
+            if !starts {
+                continue;
+            }
+        }
+        out.insert(i as u32 + 1);
+        inside = !line.contains(';');
+    }
+    out
+}
+
+fn hunks(diff: &str) -> Vec<Hunk> {
+    let mut out: Vec<Hunk> = Vec::new();
     // Whether a changed line with code has been seen in the current hunk,
     // and whether the first added one begins a function.
     let mut first_added = true;
@@ -243,22 +297,31 @@ pub fn parse_hunks(diff: &str) -> Vec<Change> {
                 .map_or(0, |n| {
                     n.split_once(',').map_or(1, |(_, c)| c.parse().unwrap_or(1))
                 });
+            let new_start = rest
+                .split(' ')
+                .nth(1)
+                .and_then(|n| n.strip_prefix('+'))
+                .and_then(|n| n.split(',').next()?.parse().ok())
+                .unwrap_or(0);
             let (start, count) = match old.split_once(',') {
                 Some((a, b)) => (a.parse().unwrap_or(0), b.parse().unwrap_or(1)),
                 None => (old.parse().unwrap_or(0), 1),
             };
-            out.push(Change {
-                start,
-                count,
-                trivial: true,
-                declares: false,
-                new_fn: false,
-                new_count,
+            out.push(Hunk {
+                change: Change {
+                    start,
+                    count,
+                    trivial: true,
+                    declares: false,
+                    new_fn: false,
+                    new_count,
+                },
+                new_start,
             });
             first_added = true;
             continue;
         }
-        let Some(hunk) = out.last_mut() else {
+        let Some(hunk) = out.last_mut().map(|h| &mut h.change) else {
             continue; // the file header, before the first hunk
         };
         let (added, text) = match line.as_bytes().first() {
@@ -267,7 +330,7 @@ pub fn parse_hunks(diff: &str) -> Vec<Change> {
             _ => continue,
         };
         let text = text.trim();
-        if text.is_empty() || text.starts_with("//") {
+        if text.is_empty() || text.starts_with("//") || harmless(text) {
             continue;
         }
         hunk.trivial = false;
@@ -308,9 +371,6 @@ fn declares(text: &str) -> bool {
         "type ",
         "const ",
         "static ",
-        "use ",
-        "mod ",
-        "extern ",
         "macro_rules!",
         "#[",
         "#![",
@@ -320,6 +380,30 @@ fn declares(text: &str) -> bool {
     .iter()
     .any(|k| t.starts_with(k))
         && !t.starts_with("const fn ")
+}
+
+/// Whether a changed line of Rust cannot change what existing code does: an
+/// import or module declaration on one line, or an attribute that only
+/// marks tests, lints or documentation.
+fn harmless(text: &str) -> bool {
+    let t = item(text);
+    let one_line = t.trim_end().ends_with(';');
+    (one_line && (t.starts_with("use ") || t.starts_with("mod ") || t.starts_with("extern crate ")))
+        || [
+            "#[test]",
+            "#[tokio::test",
+            "#[cfg(test)]",
+            "#[allow(",
+            "#[expect(",
+            "#[doc",
+            "#[must_use",
+            "#[inline",
+            "#[ignore",
+            "#[should_panic",
+            "#[rustfmt::",
+        ]
+        .iter()
+        .any(|a| t.starts_with(a))
 }
 
 fn begins_fn(text: &str) -> bool {
@@ -517,8 +601,8 @@ mod tests {
         for d in [
             "pub struct A {",
             "impl<T> A<T> {",
-            "use std::fmt;",
             "#[serde(default)]",
+            "#[derive(Debug)]",
             "pub(crate) const N: u32 = 3;",
             "type X = Y;",
         ] {
@@ -542,6 +626,58 @@ mod tests {
             assert!(begins_fn(f), "{f}");
         }
         assert!(!begins_fn("fnord();") && !begins_fn("let f = fn_ptr;"));
+    }
+
+    #[test]
+    fn imports_test_marks_and_lint_attributes_change_nothing() {
+        for h in [
+            "use std::fmt;",
+            "pub use a::b;",
+            "mod x;",
+            "pub(crate) mod y;",
+            "#[test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[cfg(test)]",
+            "#[allow(dead_code)]",
+        ] {
+            assert!(harmless(h), "{h}");
+            assert!(!declares(h) || h.starts_with("#["), "{h}");
+        }
+        for n in [
+            "use a::{",
+            "mod tests {",
+            "#[derive(Debug)]",
+            "#[serde(default)]",
+            "let x = 1;",
+        ] {
+            assert!(!harmless(n), "{n}");
+        }
+        let diff = "@@ -3 +3,2 @@\n-use a::b;\n+use a::b;\n+use a::c;\n@@ -9,0 +11 @@\n+#[test]\n";
+        assert!(parse_hunks(diff).iter().all(|c| c.trivial && !c.declares));
+        let text = "use a::b;\nuse c::{\n    d,\n    e,\n};\n\nmod x;\nmod y {\n}\nfn f() {}\n";
+        assert_eq!(
+            import_lines(text).into_iter().collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 7]
+        );
+    }
+
+    #[test]
+    fn a_changed_line_inside_a_many_line_import_changes_nothing() {
+        let f = Fixture::new("imports");
+        f.commit(
+            "a.rs",
+            "use c::{\n    d,\n    e,\n};\n\nfn a() {\n    one();\n}\n",
+        );
+        let at = f.untested().head;
+        // One name added to the import, one line of code changed.
+        f.write(
+            "a.rs",
+            "use c::{\n    d,\n    e,\n    g,\n};\n\nfn a() {\n    two();\n}\n",
+        );
+        let c = f.repo.changes_since(&at, "a.rs").unwrap();
+        assert_eq!(c.len(), 2);
+        assert!(c[0].trivial, "{:?}", c[0]);
+        assert!(!c[1].trivial && (c[1].start, c[1].count) == (7, 1));
     }
 
     #[test]
