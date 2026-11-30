@@ -61,6 +61,9 @@ second full build of the workspace and one process per test: run it when
 the machine is free. A run that stops continues at the same commit from the
 last finished test target.
 
+The environment variable `CARGO_IMPACT_MAP` names a map elsewhere than
+`[map] path`, for worktrees that share the map of the main checkout.
+
 With `-p`, the map covers only those packages. That is safe: a target the
 map was not built from runs whole whenever a file changes in its package or
 in a package it depends on. Doc tests are never in the map and run whenever

@@ -32,6 +32,8 @@ type Ran = Result<(bool, Vec<String>), String>;
 struct Tools {
     profdata: PathBuf,
     cov: PathBuf,
+    /// The host's target triple.
+    host: String,
 }
 
 fn output(cmd: &mut Command) -> Result<String, String> {
@@ -68,6 +70,7 @@ fn tools(root: &Path) -> Result<Tools, String> {
     let t = Tools {
         profdata: dir.join("llvm-profdata"),
         cov: dir.join("llvm-cov"),
+        host: host.trim().to_owned(),
     };
     if !t.profdata.is_file() || !t.cov.is_file() {
         return Err(format!(
@@ -76,6 +79,29 @@ fn tools(root: &Path) -> Result<Tools, String> {
         ));
     }
     Ok(t)
+}
+
+/// The environment variable and value that turn coverage instrumentation on.
+///
+/// The host's own `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, not `RUSTFLAGS`: a build
+/// script that runs cargo for another target (WebAssembly guests, for
+/// example) inherits the environment, and that target has no profiler
+/// runtime. Only when `RUSTFLAGS` is already set, which cargo would prefer
+/// over the other variable, the flag is added to it.
+pub fn coverage_flags(host: &str, rustflags: Option<String>) -> (String, String) {
+    match rustflags.filter(|f| !f.trim().is_empty()) {
+        Some(f) => (
+            "RUSTFLAGS".to_owned(),
+            format!("{} -C instrument-coverage", f.trim()),
+        ),
+        None => (
+            format!(
+                "CARGO_TARGET_{}_RUSTFLAGS",
+                host.to_uppercase().replace(['-', '.'], "_")
+            ),
+            "-C instrument-coverage".to_owned(),
+        ),
+    }
 }
 
 /// The test executable of a target and the other executables its build made
@@ -188,12 +214,11 @@ impl Ctx<'_> {
             Kind::Test => argv.extend(["--test".to_owned(), t.name.clone()]),
         }
         argv.extend(["--no-run", "--message-format=json"].map(str::to_owned));
-        let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-        flags.push_str(" -C instrument-coverage");
+        let (flags_var, flags) = coverage_flags(&self.tools.host, std::env::var("RUSTFLAGS").ok());
         let out = Command::new(&argv[0])
             .args(&argv[1..])
             .current_dir(self.root)
-            .env("RUSTFLAGS", flags.trim())
+            .env(flags_var, flags)
             .env("CARGO_TARGET_DIR", &self.target_dir)
             .env("CARGO_BUILD_BUILD_DIR", self.target_dir.join("build"))
             .env("LLVM_PROFILE_FILE", self.discard())
@@ -474,6 +499,28 @@ not json"#;
             Path::new("/t/debug/deps/api-3")
         );
         assert!(parse_artifacts(msgs, Kind::Test, "other").0.is_none());
+    }
+
+    #[test]
+    fn coverage_is_turned_on_for_the_host_target_only() {
+        assert_eq!(
+            coverage_flags("x86_64-unknown-linux-gnu", None),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_owned(),
+                "-C instrument-coverage".to_owned()
+            )
+        );
+        assert_eq!(
+            coverage_flags("x", Some("  ".into())).0,
+            "CARGO_TARGET_X_RUSTFLAGS"
+        );
+        assert_eq!(
+            coverage_flags("x", Some("-D warnings".into())),
+            (
+                "RUSTFLAGS".to_owned(),
+                "-D warnings -C instrument-coverage".to_owned()
+            )
+        );
     }
 
     #[test]

@@ -190,7 +190,12 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
     let (map, map_status) = if opts.no_map {
         (None, "not used (--no-map)".to_owned())
     } else {
-        match map::Map::load(&root.join(&ctx.cfg.map.path))? {
+        // CARGO_IMPACT_MAP names a map elsewhere: a worktree reads the one
+        // kept in the main checkout.
+        let path = std::env::var_os("CARGO_IMPACT_MAP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(&ctx.cfg.map.path));
+        match map::Map::load(&path)? {
             None => (
                 None,
                 format!("none at {} (whole packages run)", ctx.cfg.map.path),
