@@ -234,19 +234,9 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         }
     };
 
-    let (graph, graph_status) = if opts.no_graph {
-        (None, "not used (--no-graph)".to_owned())
-    } else if !ctx.cfg.graph.enabled {
-        (None, "not used (off in impact.toml)".to_owned())
-    } else if nothing {
-        (None, "not needed".to_owned())
-    } else {
-        match graph::ensure(root, &ctx.cfg.graph, &ctx.untested.head, ctx.dirty()) {
-            Ok((g, graph::State::Current)) => (Some(g), "current".to_owned()),
-            Ok((g, graph::State::Built)) => (Some(g), "built for this run".to_owned()),
-            Err(e) => (None, format!("not used: {e}")),
-        }
-    };
+    // Asked only when the map cannot answer for a file.
+    let lazy = (!opts.no_graph && ctx.cfg.graph.enabled && !nothing)
+        .then(|| graph::Lazy::new(root, &ctx.cfg.graph, &ctx.untested.head, ctx.dirty()));
 
     let has_tests =
         |f: &str| std::fs::read_to_string(root.join(f)).is_ok_and(|t| has_test_attribute(&t));
@@ -280,7 +270,7 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         ws: &ws,
         cfg: &ctx.cfg,
         changed: &ctx.untested.files,
-        graph: graph.as_ref().map(|g| g as &dyn graph::Dependents),
+        graph: lazy.as_ref().map(|g| g as &dyn graph::Dependents),
         map: map.as_ref(),
         has_tests: &has_tests,
         changes: &changes,
@@ -292,6 +282,12 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
                 .and_then(|t| test_names(&t))
         },
     });
+    let graph_status = match &lazy {
+        Some(l) => l.status(),
+        None if opts.no_graph => "not used (--no-graph)".to_owned(),
+        None if !ctx.cfg.graph.enabled => "not used (off in impact.toml)".to_owned(),
+        None => "not needed".to_owned(),
+    };
     if !selection.errors.is_empty() {
         return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
     }

@@ -20,6 +20,62 @@ pub trait Dependents {
     /// Files that depend on `file`, following at most `depth` steps, each
     /// with the file it depends on directly (the step that reached it).
     fn dependents(&self, file: &str, depth: usize) -> Vec<(String, String)>;
+    /// Whether there is a graph to ask: without one, no dependents does not
+    /// mean that nothing depends on a file.
+    fn known(&self) -> bool {
+        true
+    }
+}
+
+/// A graph that is loaded, and built when it has to be, only when the
+/// selection first asks it something: most changes are answered by the
+/// coverage map alone, and building the graph takes a minute or two.
+pub struct Lazy<'a> {
+    root: &'a Path,
+    cfg: &'a config::Graph,
+    head: &'a str,
+    dirty: bool,
+    got: std::cell::OnceCell<Result<(Graph, State), String>>,
+}
+
+impl<'a> Lazy<'a> {
+    pub fn new(root: &'a Path, cfg: &'a config::Graph, head: &'a str, dirty: bool) -> Self {
+        Lazy {
+            root,
+            cfg,
+            head,
+            dirty,
+            got: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> &Result<(Graph, State), String> {
+        self.got
+            .get_or_init(|| ensure(self.root, self.cfg, self.head, self.dirty))
+    }
+
+    /// What happened, for the report.
+    pub fn status(&self) -> String {
+        match self.got.get() {
+            None => "not needed".to_owned(),
+            Some(Ok((_, State::Current))) => "current".to_owned(),
+            Some(Ok((_, State::Built))) => "built for this run".to_owned(),
+            Some(Err(e)) => format!("not used: {e}"),
+        }
+    }
+}
+
+impl Dependents for Lazy<'_> {
+    fn dependents(&self, file: &str, depth: usize) -> Vec<(String, String)> {
+        match self.get() {
+            Ok((g, _)) => g.dependents(file, depth),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn known(&self) -> bool {
+        self.get().is_ok()
+    }
 }
 
 #[derive(Debug, Default)]

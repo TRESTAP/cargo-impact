@@ -242,7 +242,13 @@ impl Selector<'_> {
         }
         for t in owners {
             let module = module_path(t.dir(), f).filter(|_| (self.inp.has_tests)(f));
+            // The graph is asked only when the map does not have the target.
+            let has_map = self
+                .inp
+                .map
+                .is_some_and(|m| m.has_target(&pkg.name, Kind::Test, &t.name));
             if let Some(m) = &module
+                && !has_map
                 && self.used_only_by(f, &t.src)
             {
                 self.add_filter(&pkg.name, Kind::Test, &t.name, &format!("{m}::"), reason);
@@ -291,7 +297,7 @@ impl Selector<'_> {
     /// a graph nothing is known, so the answer is no.
     fn used_only_by(&self, f: &str, root: &str) -> bool {
         match self.inp.graph {
-            Some(g) => g.dependents(f, 1).iter().all(|(d, _)| d == root || d == f),
+            Some(g) => g.known() && g.dependents(f, 1).iter().all(|(d, _)| d == root || d == f),
             None => false,
         }
     }
@@ -340,6 +346,24 @@ impl Selector<'_> {
                 // A file that did not exist when the map was built: its
                 // code runs only through changed lines of other files.
                 narrowed = true;
+            } else if let Some(users) = (self.inp.type_users)(f) {
+                // Types only: the tests that ran the lines naming a changed
+                // type. A type no file names, or one only unexecuted lines
+                // name, is run by no mapped test.
+                let others = self.inp.cfg.map.other_packages;
+                for (d, lines) in &users {
+                    if let Some(tests) = map.tests_at(d, lines) {
+                        let tests: Vec<TestId<'_>> = tests
+                            .into_iter()
+                            .filter(|t| others || t.package == pkg.name)
+                            .collect();
+                        self.add_tests(
+                            &tests,
+                            &format!("ran the lines of {d} that name a type changed in {f}"),
+                        );
+                    }
+                }
+                narrowed = true;
             } else if let Some(g) = self.inp.graph {
                 // No test ran the file itself (types only, or new): the
                 // tests of what depends on it stand in.
@@ -356,26 +380,6 @@ impl Selector<'_> {
                         narrowed = true;
                     }
                 }
-            }
-            // Types only, and the graph knows no user (it resolves no type
-            // names): the tests that ran the lines naming a changed type.
-            // A type no file names, or one only unexecuted lines name, is
-            // run by no mapped test.
-            if !narrowed && let Some(users) = (self.inp.type_users)(f) {
-                let others = self.inp.cfg.map.other_packages;
-                for (d, lines) in &users {
-                    if let Some(tests) = map.tests_at(d, lines) {
-                        let tests: Vec<TestId<'_>> = tests
-                            .into_iter()
-                            .filter(|t| others || t.package == pkg.name)
-                            .collect();
-                        self.add_tests(
-                            &tests,
-                            &format!("ran the lines of {d} that name a type changed in {f}"),
-                        );
-                    }
-                }
-                narrowed = true;
             }
         }
         if let Some(map) = self.inp.map {
