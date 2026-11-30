@@ -204,6 +204,13 @@ impl Repo {
         Some(parse_hunks(&diff))
     }
 
+    /// The files that differ between `commit` and the working tree; empty
+    /// when git cannot say.
+    pub fn changed_since(&self, commit: &str) -> Vec<String> {
+        self.zlist(&["diff", "--name-only", "--no-renames", "-z", commit])
+            .unwrap_or_default()
+    }
+
     /// Commits between `from` and HEAD; `None` when `from` is unknown here
     /// or not an ancestor of HEAD.
     pub fn commits_since(&self, from: &str) -> Option<u32> {

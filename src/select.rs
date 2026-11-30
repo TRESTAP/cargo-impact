@@ -51,6 +51,9 @@ pub struct Inputs<'a> {
     /// What changed in the file at this path since the map's commit, in
     /// that commit's line numbers; `None` when unknown.
     pub changes: &'a dyn Fn(&str) -> Option<Vec<Change>>,
+    /// The files changed since the map's commit (empty without a map):
+    /// test code among them may hold tests the map does not know.
+    pub since_map: &'a [String],
 }
 
 pub fn select(inp: &Inputs<'_>) -> Selection {
@@ -335,6 +338,32 @@ impl Selector<'_> {
             &failed,
             &format!("did not pass when the coverage map was built, and {f} changed"),
         );
+        // Test code changed since the map was built may hold tests the map
+        // does not know: it runs with its package, and with the packages
+        // its package depends on, until the map is rebuilt.
+        let since = self.inp.since_map;
+        for g in since {
+            let Some(q) = ws.owner(g) else { continue };
+            let mapped = q
+                .targets
+                .iter()
+                .any(|t| map.has_target(&q.name, t.kind, &t.name));
+            if !users.contains(&q.name)
+                || !(mapped || q.name == pkg.name)
+                || !g.ends_with(".rs")
+                || !(self.inp.has_tests)(g)
+            {
+                continue;
+            }
+            let reason = format!(
+                "{g} changed since the coverage map was built (it may hold tests the map does not know), and {f} changed"
+            );
+            if is_test_file(q, g) {
+                self.test_file(q, g, &reason);
+            } else {
+                self.unit_tests(q, g, &reason);
+            }
+        }
     }
 
     /// The unit tests inside source file `f`.
@@ -434,6 +463,11 @@ fn is_test_file(pkg: &Package, f: &str) -> bool {
 mod tests {
     use super::*;
     use crate::workspace::Target;
+
+    thread_local! {
+        /// The files changed since the map's commit, for the next `run`.
+        static SINCE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     struct Deps(Vec<(&'static str, &'static str)>);
 
@@ -538,6 +572,7 @@ mod tests {
             map,
             has_tests: &has_tests,
             changes,
+            since_map: &SINCE.with(|s| s.borrow().clone()),
         })
     }
 
@@ -906,6 +941,59 @@ mod tests {
             "{:?}",
             keys(&s)
         );
+    }
+
+    #[test]
+    fn test_code_changed_since_the_map_was_built_runs_with_its_package_and_dependencies() {
+        let m = map();
+        let change = Change {
+            start: 2,
+            count: 1,
+            trivial: false,
+            declares: false,
+            new_fn: false,
+        };
+        // Since the map: a test was added to api's keys target and to cli's
+        // flow target; a helper without tests and a document changed too.
+        SINCE.with(|s| {
+            *s.borrow_mut() = [
+                "crates/api/tests/keys.rs",
+                "crates/cli/tests/flow.rs",
+                "crates/api/src/plain.rs",
+                "docs/x.md",
+            ]
+            .map(String::from)
+            .into()
+        });
+        // Line 2 of rest.rs: the map knows only the grants test for it.
+        let s = run_with(
+            &["crates/api/src/rest.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+            &|_| Some(vec![change.clone()]),
+        );
+        assert_eq!(
+            keys(&s),
+            [
+                "api/test/grants=grant_is_listed",
+                "api/test/keys=*",
+                "cli/test/flow=*"
+            ]
+        );
+        // A change in cli does not pull in api's test file.
+        let s = run(
+            &["crates/cli/src/plain.rs"],
+            None,
+            Some(&m),
+            &Config::default(),
+        );
+        assert!(
+            keys(&s).iter().all(|k| k.starts_with("cli/")),
+            "{:?}",
+            keys(&s)
+        );
+        SINCE.with(|s| s.borrow_mut().clear());
     }
 
     #[test]

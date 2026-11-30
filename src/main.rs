@@ -247,6 +247,10 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         map.as_ref()
             .and_then(|m| ctx.repo.changes_since(&m.commit, f))
     };
+    let since_map = map
+        .as_ref()
+        .map(|m| ctx.repo.changed_since(&m.commit))
+        .unwrap_or_default();
     let selection = select::select(&select::Inputs {
         ws: &ws,
         cfg: &ctx.cfg,
@@ -255,6 +259,7 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         map: map.as_ref(),
         has_tests: &has_tests,
         changes: &changes,
+        since_map: &since_map,
     });
     if !selection.errors.is_empty() {
         return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
