@@ -202,6 +202,24 @@ impl Repo {
             ])
             .ok()?;
         let mut found = hunks(&diff);
+        // A file git does not track yet is not in the diff: it is new, like
+        // a committed file that `commit` does not have.
+        if found.is_empty()
+            && self
+                .git(&["cat-file", "-e", &format!("{commit}:{file}")])
+                .is_err()
+            && let Ok(text) = std::fs::read_to_string(self.root.join(file))
+        {
+            return Some(vec![Change {
+                start: 0,
+                count: 0,
+                trivial: false,
+                declares: false,
+                new_fn: false,
+                new_count: u32::try_from(text.lines().count()).unwrap_or(u32::MAX),
+                doc: false,
+            }]);
+        }
         // An import spread over several lines: a changed line inside it is
         // not recognisable alone, so the statements are found in the file's
         // old and new text.
