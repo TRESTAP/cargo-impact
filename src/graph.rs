@@ -50,8 +50,11 @@ impl<'a> Lazy<'a> {
     }
 
     fn get(&self) -> &Result<(Graph, State), String> {
-        self.got
-            .get_or_init(|| ensure(self.root, self.cfg, self.head, self.dirty))
+        self.got.get_or_init(|| {
+            crate::debug::timed("code graph: load or build", || {
+                ensure(self.root, self.cfg, self.head, self.dirty)
+            })
+        })
     }
 
     /// What happened, for the report.

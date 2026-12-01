@@ -2,6 +2,7 @@
 //! affect. See README.md.
 
 mod config;
+mod debug;
 mod git;
 mod glob;
 mod graph;
@@ -47,6 +48,14 @@ Options:
   --no-mark      run: do not record HEAD as tested
   --keep-going   run: do not stop at the first failing target
   --json         status, list: machine-readable output
+  --debug        list, run: where the time went (each phase of the selection;
+                 run: per target the build apart from the tests, and the
+                 tests counted) and what each changed file selected, on
+                 standard error; with list --json under the key `debug`.
+                 Also on with CARGO_IMPACT_DEBUG=1
+  --debug-file PATH
+                 --debug, and one JSON line per command appended to PATH.
+                 Also CARGO_IMPACT_DEBUG_FILE
 ";
 
 #[derive(Debug, Default)]
@@ -65,6 +74,8 @@ struct Opts {
     no_mark: bool,
     keep_going: bool,
     json: bool,
+    debug: bool,
+    debug_file: Option<String>,
     cargo_args: Vec<String>,
     test_args: Vec<String>,
 }
@@ -87,6 +98,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-mark" => o.no_mark = true,
             "--keep-going" => o.keep_going = true,
             "--json" => o.json = true,
+            "--debug" => o.debug = true,
+            "--debug-file" => {
+                o.debug_file = Some(it.next().ok_or("--debug-file needs a path")?.clone())
+            }
             "--workspace" => o.workspace = true,
             "-p" | "--package" => o
                 .packages
@@ -124,6 +139,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty() && v != "0");
+    let file = opts
+        .debug_file
+        .clone()
+        .or_else(|| env("CARGO_IMPACT_DEBUG_FILE"));
+    if opts.debug || file.is_some() || env("CARGO_IMPACT_DEBUG").is_some() {
+        debug::enable(file.map(std::path::PathBuf::from));
+    }
     match dispatch(&opts) {
         Ok(code) => code,
         Err(e) => {
@@ -148,7 +171,9 @@ impl Context {
         if let Some(b) = &opts.base {
             cfg.base = b.clone();
         }
-        let untested = repo.untested(&cfg.base, opts.since.as_deref())?;
+        let untested = debug::timed("git: untested commits and files", || {
+            repo.untested(&cfg.base, opts.since.as_deref())
+        })?;
         Ok(Context {
             repo,
             cfg,
@@ -187,11 +212,47 @@ struct Prepared {
     steps: Vec<Step>,
     graph: String,
     map: String,
+    /// How many tests the coverage map knows, when there is one.
+    map_tests: Option<usize>,
+}
+
+impl Prepared {
+    /// How many tests will run and how many are skipped, as far as the
+    /// coverage map can say.
+    fn forecast(&self) -> String {
+        let expected: usize = self.steps.iter().filter_map(|s| s.expected).sum();
+        let unknown = self.steps.iter().filter(|s| s.expected.is_none()).count();
+        let rest = match unknown {
+            0 => String::new(),
+            n => format!(
+                "; {n} target(s) the map does not have (doc tests among them) run whole, how many tests is known only then"
+            ),
+        };
+        match self.map_tests {
+            Some(total) => format!(
+                "tests: about {expected} to run, {} of the {total} in the coverage map skipped{rest}",
+                total.saturating_sub(expected)
+            ),
+            None => {
+                "tests: how many run is known only when they have run (no coverage map)".to_owned()
+            }
+        }
+    }
+
+    fn forecast_json(&self) -> serde_json::Value {
+        let expected: usize = self.steps.iter().filter_map(|s| s.expected).sum();
+        serde_json::json!({
+            "expected": expected,
+            "in_map": self.map_tests,
+            "skipped": self.map_tests.map(|t| t.saturating_sub(expected)),
+            "targets_not_in_map": self.steps.iter().filter(|s| s.expected.is_none()).count(),
+        })
+    }
 }
 
 fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
     let root = &ctx.repo.root;
-    let ws = workspace::Workspace::load(root)?;
+    let ws = debug::timed("cargo metadata", || workspace::Workspace::load(root))?;
     // Nothing changed: no graph is needed, and none is built.
     let nothing = ctx.untested.files.is_empty();
 
@@ -203,7 +264,7 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
         let path = std::env::var_os("CARGO_IMPACT_MAP")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join(&ctx.cfg.map.path));
-        match map::Map::load(&path) {
+        match debug::timed("coverage map: load", || map::Map::load(&path)) {
             // A map this version cannot read is like no map: the selection
             // is wider, never wrong.
             Err(e) => (None, format!("not used: {e}")),
@@ -244,28 +305,38 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
     let changes = |f: &str| {
         // Only what the branch did itself: places that came with merged
         // commits were tested where they were made.
-        map.as_ref().and_then(|m| {
-            ctx.repo
-                .own_changes_since(&m.commit, ctx.untested.start.commit(), f)
+        debug::timed("git: a file's own changed lines", || {
+            map.as_ref().and_then(|m| {
+                ctx.repo
+                    .own_changes_since(&m.commit, ctx.untested.start.commit(), f)
+            })
         })
     };
-    let since_map = map
-        .as_ref()
-        .map(|m| ctx.repo.changed_since(&m.commit))
-        .unwrap_or_default();
+    let since_map = debug::timed("git: files changed since the map", || {
+        map.as_ref()
+            .map(|m| ctx.repo.changed_since(&m.commit))
+            .unwrap_or_default()
+    });
     let type_users = |f: &str| {
-        map.as_ref()?;
-        let names = ctx
-            .repo
-            .changed_types_since(ctx.untested.start.commit(), f)?;
-        let pkg = ws.owner(f)?;
-        // In the text of the map's commit, whose line numbers the map has:
-        // a use that is newer is a change of the file that uses it.
-        Some(
-            ctx.repo
-                .lines_naming(&map.as_ref()?.commit, &pkg.dir, f, &names),
+        debug::timed(
+            "git: a file's changed types and the lines naming them",
+            || -> Option<select::Users> {
+                map.as_ref()?;
+                let names = ctx
+                    .repo
+                    .changed_types_since(ctx.untested.start.commit(), f)?;
+                let pkg = ws.owner(f)?;
+                // In the text of the map's commit, whose line numbers the
+                // map has: a use that is newer is a change of the file that
+                // uses it.
+                Some(
+                    ctx.repo
+                        .lines_naming(&map.as_ref()?.commit, &pkg.dir, f, &names),
+                )
+            },
         )
     };
+    let select_start = std::time::Instant::now();
     let selection = select::select(&select::Inputs {
         ws: &ws,
         cfg: &ctx.cfg,
@@ -282,6 +353,10 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
                 .and_then(|t| test_names(&t))
         },
     });
+    debug::add(
+        "selection (with its git and code graph calls)",
+        select_start.elapsed().as_secs_f64(),
+    );
     let graph_status = match &lazy {
         Some(l) => l.status(),
         None if opts.no_graph => "not used (--no-graph)".to_owned(),
@@ -291,8 +366,12 @@ fn prepare(ctx: &Context, opts: &Opts) -> Result<Prepared, String> {
     if !selection.errors.is_empty() {
         return Err(format!("impact.toml:\n  {}", selection.errors.join("\n  ")));
     }
-    let steps = run::plan(&selection);
+    let mut steps = run::plan(&selection);
+    if let Some(m) = &map {
+        run::estimate(&mut steps, m);
+    }
     Ok(Prepared {
+        map_tests: map.as_ref().map(|m| m.tests.len()),
         selection,
         steps,
         graph: graph_status,
@@ -376,6 +455,7 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "list" => {
+            let start = std::time::Instant::now();
             let ctx = Context::load(opts)?;
             let p = prepare(&ctx, opts)?;
             if opts.json {
@@ -383,6 +463,7 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                 v["graph"] = p.graph.clone().into();
                 v["map"] = p.map.clone().into();
                 v["notes"] = p.selection.notes.clone().into();
+                v["tests"] = p.forecast_json();
                 v["skipped"] = p
                     .selection
                     .skipped
@@ -398,22 +479,38 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                             "kind": s.kind.map_or("doc", |k| k.as_str()),
                             "target": s.target,
                             "filters": s.filters,
+                            "expected": s.expected,
+                            "known": s.known,
                             "reasons": s.reasons,
                             "command": s.command(&opts.cargo_args, &opts.test_args),
                         })
                     })
                     .collect();
+                if debug::on() {
+                    v["debug"] = debug_json(opts, &ctx, &p, start, None);
+                }
                 println!("{}", serde_json::to_string_pretty(&v).unwrap());
             } else {
                 print_plan(&ctx, &p, true);
             }
+            if debug::on() {
+                if !opts.json {
+                    eprint!("{}", debug_text(&p, start));
+                }
+                debug::write(&debug_json(opts, &ctx, &p, start, None));
+            }
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
+            let start = std::time::Instant::now();
             let ctx = Context::load(opts)?;
             let p = prepare(&ctx, opts)?;
+            let selected_secs = start.elapsed().as_secs_f64();
             print_plan(&ctx, &p, false);
-            let failed = run::run(
+            if debug::on() {
+                eprint!("{}", debug_text(&p, start));
+            }
+            let run::Outcome { failed, times } = run::run(
                 &ctx.repo.root,
                 &ctx.cfg.run,
                 &p.steps,
@@ -421,7 +518,45 @@ fn dispatch(opts: &Opts) -> Result<ExitCode, String> {
                     cargo_args: &opts.cargo_args,
                     test_args: &opts.test_args,
                     keep_going: opts.keep_going,
+                    debug: debug::on(),
                 },
+            );
+            if debug::on() {
+                let sum = |f: &dyn Fn(&run::StepTime) -> f64| times.iter().map(f).sum::<f64>();
+                eprintln!(
+                    "\nimpact: debug: {} of {} step(s) run in {:.1} s: selection {:.1} s, build {:.1} s, tests {:.1} s, after-target {:.1} s",
+                    times.len(),
+                    p.steps.len(),
+                    start.elapsed().as_secs_f64(),
+                    selected_secs,
+                    sum(&|t| t.build_secs.unwrap_or(0.0)),
+                    sum(&|t| t.test_secs),
+                    sum(&|t| t.after_secs),
+                );
+                for t in &times {
+                    eprintln!("  {}", t.line());
+                }
+                debug::write(&debug_json(opts, &ctx, &p, start, Some(&times)));
+            }
+            let sum = run::Totals::of(&times);
+            // Tests the map knows in targets that were not selected at all.
+            let elsewhere = p.map_tests.map(|total| {
+                total.saturating_sub(p.steps.iter().filter_map(|s| s.known).sum::<usize>())
+            });
+            eprintln!(
+                "\nimpact: tests: {} run ({} passed, {} failed), {} ignored; skipped: {} in the {} target(s) that ran{}; {} of {} step(s) done in {:.0} s",
+                sum.passed + sum.failed,
+                sum.passed,
+                sum.failed,
+                sum.ignored,
+                sum.skipped,
+                times.len(),
+                elsewhere.map_or(String::new(), |n| format!(
+                    ", {n} in targets of the coverage map that were not selected"
+                )),
+                times.len(),
+                p.steps.len(),
+                start.elapsed().as_secs_f64()
             );
             if !failed.is_empty() {
                 eprintln!("\nimpact: FAILED: {}", failed.join(", "));
@@ -635,6 +770,105 @@ fn status_json(ctx: &Context) -> serde_json::Value {
     })
 }
 
+/// The debug data for people: the phases, then the changed files by how
+/// much each selected.
+fn debug_text(p: &Prepared, start: std::time::Instant) -> String {
+    let mut out = format!(
+        "\nimpact: debug: selection took {:.2} s\n",
+        start.elapsed().as_secs_f64()
+    );
+    for (name, secs, calls) in debug::phases() {
+        out.push_str(&format!("  {secs:>8.3} s  {calls:>5} call(s)  {name}\n"));
+    }
+    let mut files: Vec<&select::FileEffect> = p
+        .selection
+        .files
+        .iter()
+        .filter(|f| f.tests > 0 || !f.whole.is_empty())
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse((f.whole.len(), f.tests)));
+    out.push_str(&format!(
+        "impact: debug: {} of {} changed file(s) selected tests (tests: filters no earlier file had added):\n",
+        files.iter().filter(|f| f.file != "(always)").count(),
+        p.selection.files.len().saturating_sub(1),
+    ));
+    for f in files.iter().take(40) {
+        out.push_str(&format!(
+            "  {}: {} test(s), {} whole target(s), {:.3} s\n",
+            f.file,
+            f.tests,
+            f.whole.len(),
+            f.secs
+        ));
+        for w in f.whole.iter().take(6) {
+            out.push_str(&format!("      whole {w}\n"));
+        }
+        for r in f.reasons.iter().take(3) {
+            out.push_str(&format!("      because {r}\n"));
+        }
+        if f.reasons.len() > 3 {
+            out.push_str(&format!(
+                "      ... and {} more reason(s)\n",
+                f.reasons.len() - 3
+            ));
+        }
+    }
+    if files.len() > 40 {
+        out.push_str(&format!(
+            "  ... and {} more (all of them with --json or --debug-file)\n",
+            files.len() - 40
+        ));
+    }
+    out
+}
+
+/// The debug data as JSON: one record per command.
+fn debug_json(
+    opts: &Opts,
+    ctx: &Context,
+    p: &Prepared,
+    start: std::time::Instant,
+    times: Option<&[run::StepTime]>,
+) -> serde_json::Value {
+    let u = &ctx.untested;
+    let mut v = serde_json::json!({
+        "time": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        "command": opts.command,
+        "branch": u.branch,
+        "head": u.head,
+        "since": u.start.commit(),
+        "changed_files": u.files.len(),
+        "uncommitted": ctx.dirty(),
+        "map": p.map,
+        "graph": p.graph,
+        "secs": debug::round(start.elapsed().as_secs_f64()),
+        "tests": p.forecast_json(),
+        "phases": debug::phases_json(),
+        "files": p.selection.files.iter().map(|f| serde_json::json!({
+            "file": f.file,
+            "tests": f.tests,
+            "whole": f.whole,
+            "reasons": f.reasons.iter().take(12).collect::<Vec<_>>(),
+            "reason_count": f.reasons.len(),
+            "secs": debug::round(f.secs),
+        })).collect::<Vec<_>>(),
+        "steps": p.steps.iter().map(|s| serde_json::json!({
+            "step": s.label(),
+            "whole": s.filters.is_empty(),
+            "filters": s.filters.len(),
+            "expected": s.expected,
+            "known": s.known,
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(times) = times {
+        v["run"] = times.iter().map(run::StepTime::json).collect();
+        v["passed"] = (times.len() == p.steps.len() && times.iter().all(|t| t.ok)).into();
+    }
+    v
+}
+
 /// The plan for people, on stderr when tests follow (`full` false) so that
 /// stdout carries only what `list` was asked for.
 fn print_plan(ctx: &Context, p: &Prepared, full: bool) {
@@ -664,13 +898,18 @@ fn print_plan(ctx: &Context, p: &Prepared, full: bool) {
             p.steps.len(),
             packages.len()
         ));
+        line(p.forecast());
     }
     for s in &p.steps {
         let scope = match s.filters.len() {
             0 => "all".to_owned(),
             n => format!("{n} filter(s)"),
         };
-        line(format!("  {:<44} {scope}", s.label()));
+        let count = match (s.expected, s.known) {
+            (Some(e), Some(k)) => format!("  about {e} of {k} test(s)"),
+            _ => String::new(),
+        };
+        line(format!("  {:<44} {scope}{count}", s.label()));
         if full {
             for f in s.filters.iter().take(6) {
                 line(format!("      only {f}"));
@@ -738,6 +977,9 @@ mod tests {
         assert_eq!(m.jobs, Some(3));
         assert!(parse(&args("list build")).is_err());
         assert!(parse(&args("list --since")).is_err());
+        let d = parse(&args("run --debug-file .impact/debug.jsonl --debug")).unwrap();
+        assert!(d.debug);
+        assert_eq!(d.debug_file.as_deref(), Some(".impact/debug.jsonl"));
     }
 
     #[test]

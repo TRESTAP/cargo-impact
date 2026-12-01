@@ -37,6 +37,22 @@ pub struct Selection {
     pub notes: Vec<String>,
     /// Mistakes in `impact.toml` that would silently drop a test.
     pub errors: Vec<String>,
+    /// What each changed file added, in the order they were looked at; the
+    /// tests that always run come last, as `(always)`. Debug data.
+    pub files: Vec<FileEffect>,
+}
+
+/// What one changed file added to the selection.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct FileEffect {
+    pub file: String,
+    /// Targets that run whole because of this file (and did not before it).
+    pub whole: BTreeSet<String>,
+    /// Test filters this file added that no earlier file had added.
+    pub tests: usize,
+    pub reasons: BTreeSet<String>,
+    /// Seconds spent deciding for this file.
+    pub secs: f64,
 }
 
 pub struct Inputs<'a> {
@@ -68,13 +84,18 @@ pub fn select(inp: &Inputs<'_>) -> Selection {
         inp,
         out: Selection::default(),
         unknown_map_tests: 0,
+        cur: FileEffect::default(),
     };
     for f in inp.changed {
+        let start = std::time::Instant::now();
         s.file(f);
+        s.effect_of(f, start);
     }
+    let start = std::time::Instant::now();
     for spec in &inp.cfg.always {
         s.spec(spec, "always (impact.toml)", "always");
     }
+    s.effect_of("(always)", start);
     if s.unknown_map_tests > 0 {
         s.out.notes.push(format!(
             "{} test(s) of the coverage map are in targets that no longer exist; rebuild the map",
@@ -95,17 +116,33 @@ struct Selector<'a> {
     inp: &'a Inputs<'a>,
     out: Selection,
     unknown_map_tests: usize,
+    /// What the file being looked at has added so far.
+    cur: FileEffect,
 }
 
 impl Selector<'_> {
+    /// Closes the record of what `file` added.
+    fn effect_of(&mut self, file: &str, start: std::time::Instant) {
+        let mut e = std::mem::take(&mut self.cur);
+        e.file = file.to_owned();
+        e.secs = start.elapsed().as_secs_f64();
+        self.out.files.push(e);
+    }
+
     fn add_all(&mut self, pkg: &Package, kind: Kind, name: &str, reason: &str) {
         let e = self
             .out
             .targets
             .entry((pkg.name.clone(), kind, name.to_owned()))
             .or_default();
+        if !e.all {
+            self.cur
+                .whole
+                .insert(format!("{} {} {name}", pkg.name, kind.as_str()));
+        }
         e.all = true;
         e.reasons.insert(reason.to_owned());
+        self.cur.reasons.insert(reason.to_owned());
     }
 
     fn add_filter(&mut self, pkg: &str, kind: Kind, name: &str, filter: &str, reason: &str) {
@@ -114,8 +151,13 @@ impl Selector<'_> {
             .targets
             .entry((pkg.to_owned(), kind, name.to_owned()))
             .or_default();
-        e.filters.insert(filter.to_owned());
+        if e.filters.insert(filter.to_owned()) {
+            self.cur.tests += 1;
+        }
         e.reasons.insert(reason.to_owned());
+        if !self.cur.reasons.contains(reason) {
+            self.cur.reasons.insert(reason.to_owned());
+        }
     }
 
     fn add_package(&mut self, pkg: &Package, reason: &str) {
@@ -192,12 +234,17 @@ impl Selector<'_> {
                 match filter {
                     Some(m) => self.add_filter(&pkg.name, Kind::Test, &target, &m, &reason),
                     None => {
+                        let label = format!("{} test {target}", pkg.name);
                         let e = self
                             .out
                             .targets
                             .entry((pkg.name.clone(), Kind::Test, target))
                             .or_default();
+                        if !e.all {
+                            self.cur.whole.insert(label);
+                        }
                         e.all = true;
+                        self.cur.reasons.insert(reason.clone());
                         e.reasons.insert(reason);
                     }
                 }
@@ -818,6 +865,53 @@ mod tests {
             ]
         );
         assert!(s.doc.contains_key("api"));
+    }
+
+    #[test]
+    fn what_each_changed_file_added_is_recorded() {
+        let cfg = Config {
+            always: vec!["cli/test/flow".into()],
+            ..Config::default()
+        };
+        let m = map();
+        let s = run(
+            &[
+                "crates/api/src/rest.rs",
+                "crates/api/tests/keys.rs",
+                "docs/x.md",
+            ],
+            None,
+            Some(&m),
+            &cfg,
+        );
+        let files: Vec<&str> = s.files.iter().map(|f| f.file.as_str()).collect();
+        assert_eq!(
+            files,
+            [
+                "crates/api/src/rest.rs",
+                "crates/api/tests/keys.rs",
+                "docs/x.md",
+                "(always)"
+            ]
+        );
+        // The map narrows rest.rs to the tests that ran it.
+        assert!(s.files[0].tests >= 1, "{:?}", s.files[0]);
+        assert!(!s.files[0].reasons.is_empty());
+        assert!(
+            s.files[1].whole.contains("api test keys"),
+            "{:?}",
+            s.files[1]
+        );
+        assert_eq!(
+            (s.files[2].tests, s.files[2].whole.len()),
+            (0, 0),
+            "a file outside every package adds nothing"
+        );
+        assert!(
+            s.files[3].whole.contains("cli test flow"),
+            "{:?}",
+            s.files[3]
+        );
     }
 
     #[test]

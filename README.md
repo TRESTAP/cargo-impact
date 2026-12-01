@@ -168,6 +168,55 @@ Patterns: `*` and `?` inside one path segment, `**` for any number of
 segments. Add `graphify-out/` and `.impact/` to the repository's
 `.gitignore`.
 
+## Debug data
+
+`--debug` (or `CARGO_IMPACT_DEBUG=1`) with `list` or `run` says on standard
+error where the time went and why the selection is what it is:
+
+- each phase of the selection with its seconds and calls: reading git,
+  `cargo metadata`, loading the map, the per-file git calls, loading or
+  building the code graph;
+- each changed file with the tests it added (filters no earlier file had
+  added), the targets it made run whole, its reasons and the seconds spent
+  on it; the tests that always run are listed as `(always)`;
+- `run` only: each target is built first (`cargo test --no-run`) so that
+  building and running are timed apart, the tests are counted from the
+  harness's `test result:` lines, and `after_target` is timed. A line per
+  step, and the sums at the end. Doc tests are not built apart.
+
+`--debug-file PATH` (or `CARGO_IMPACT_DEBUG_FILE`) does the same and also
+appends one JSON line per command to PATH: `command`, `branch`, `head`,
+`since`, `map`, `graph`, `secs`, `phases`, `files` (every changed file, as
+above), `steps` (what was selected) and, for `run`, `run` (per step `ok`,
+`build_secs`, `test_secs`, `after_secs`, `passed`, `failed`, `ignored`,
+`filtered_out`, `harness_secs`) and `passed`. `list --json --debug` carries
+the same record under the key `debug`.
+
+The separate build costs one more `cargo` start per target (a second or
+two when nothing has to be built).
+
+## What a run logs
+
+Always, on standard error:
+
+- with the plan: `tests: about 82 to run, 1798 of the 1880 in the coverage
+  map skipped`, and per target `about 30 of 489 test(s)`. The numbers come
+  from the coverage map: a filter that matches no test of the map counts as
+  one (a test newer than the map); targets the map does not have, and doc
+  tests, are counted only when they have run;
+- before each target: `impact: [3/10] api test it: about 30 of 489 test(s)
+  to run, 459 skipped`;
+- after each target, from the harness's own `test result:` lines:
+  `impact: [3/10] done: api test it: tests 11.2 s (30 passed, 0 failed, 0
+  ignored, 459 skipped; harness 10.8 s)`, then the running totals:
+  `impact: so far: 54 test(s) run (54 passed, 0 failed), 0 ignored, 1203
+  skipped, 7 step(s) left, 212 s`;
+- at the end: the tests run, passed, failed and ignored, those skipped in
+  the targets that ran, and those of the map in targets not selected.
+
+`list --json` has the same forecast under `tests` and per step
+(`expected`, `known`).
+
 ## Limits
 
 - Module filters come from file paths (`src/a/b.rs` is `a::b`); a module
